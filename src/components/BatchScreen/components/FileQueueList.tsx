@@ -119,7 +119,7 @@ export const FileQueueList: React.FC<FileQueueListProps> = ({
                     )}
                   </>
                 )}
-                {' | '}{formatFileSize(file.file.size)}
+                {file.file && <>{' | '}{formatFileSize(file.file.size)}</>}
               </div>
 
               {file.status === 'processing' && file.progress !== undefined && (

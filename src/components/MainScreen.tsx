@@ -16,6 +16,8 @@ import SubtitlePreviewModal from './SubtitlePreviewModal';
 import QualityReportModal from './QualityReportModal';
 import { isVideoFile, isAudioFile, isSubtitleFile, isAudioVideoFile } from '../utils/fileTypeUtils';
 import { consolidateLanguages, getBestVariantForApi } from '../utils/languageMapper';
+import { storageService, PendingJob } from '../services/storageService';
+import { pendingFileStore } from '../services/pendingFileStore';
 
 interface QualitySummary {
   quality?: QualityReport;
@@ -44,6 +46,7 @@ interface MainScreenProps {
 function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUpdate, onProcessingStateChange, onEstimatedCostChange }: MainScreenProps) {
   const {
     isAuthenticated,
+    sessionExpired,
     credits,
     config: configFromContext,
     transcriptionInfo: contextTranscriptionInfo,
@@ -112,6 +115,15 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   const [servicesInfo, setServicesInfo] = useState<ServicesInfo | null>(null);
   const languageDetectionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // ── Pending job tracking (survives reload / crash / session expiry) ──
+  // resumedJob holds the persisted job metadata when we're tracking a job that
+  // was submitted in a previous page session (selectedFile is gone by then).
+  const [resumedJob, setResumedJob] = useState<PendingJob | null>(null);
+  const isPollingRef = useRef(false);
+  const pollInFlightRef = useRef(false);
+  const visibilityHandlerRef = useRef<(() => void) | null>(null);
+  const pollingIntervalMs = (config.pollingIntervalSeconds || 10) * 1000;
+  const pollingTimeoutMs = (config.pollingTimeoutSeconds || 7200) * 1000;
 
   const clearLanguageDetectionTimeout = () => {
     if (languageDetectionTimeoutRef.current) {
@@ -126,6 +138,29 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
       pollingTimeoutRef.current = null;
     }
   };
+
+  // Clear both halves of the pending-job tracking (metadata + stored File)
+  const clearPendingJobTracking = () => {
+    storageService.clearPendingJob();
+    void pendingFileStore.clearPendingFile();
+  };
+
+  const removeVisibilityHandler = () => {
+    if (visibilityHandlerRef.current) {
+      document.removeEventListener('visibilitychange', visibilityHandlerRef.current);
+      visibilityHandlerRef.current = null;
+    }
+  };
+
+  // Stop polling when the component unmounts (navigation). The persisted job
+  // is kept so tracking resumes when the user returns to this screen.
+  useEffect(() => {
+    return () => {
+      isPollingRef.current = false;
+      clearPollingTimeout();
+      removeVisibilityHandler();
+    };
+  }, []);
 
   // Fetch ServicesInfo for pricing data
   useEffect(() => {
@@ -175,10 +210,21 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
 
   const handleStopProcess = () => {
     logger.info('MainScreen', 'User requested to stop process');
+    isPollingRef.current = false;
     clearPollingTimeout();
+    removeVisibilityHandler();
     setIsProcessing(false);
     setAppProcessing(false);
-    setStatusMessage({ type: 'info', message: 'Process cancelled by user' });
+    if (storageService.getPendingJob()) {
+      // A job was already submitted — it may still complete on the server and be charged.
+      // Keep it persisted so tracking (and the result) can be resumed later.
+      setStatusMessage({
+        type: 'info',
+        message: 'Tracking stopped. The job continues on the server and will be charged if it completes — reload the page or start the same file again to resume tracking.'
+      });
+    } else {
+      setStatusMessage({ type: 'info', message: 'Process cancelled by user' });
+    }
   };
 
   useEffect(() => {
@@ -606,6 +652,37 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   const handleProcess = async () => {
     if (!selectedFile || !fileType) return;
 
+    // ── Re-submission guard ──
+    // Never create a duplicate job while one is still pending: each completed
+    // job is charged separately, and re-uploading a file whose job is stuck is
+    // the main source of "charged but got nothing" reports.
+    const pendingJob = storageService.getPendingJob();
+    if (pendingJob && !isPollingRef.current) {
+      if (Date.now() - pendingJob.submittedAt >= pollingTimeoutMs) {
+        // Tracking timed out long ago — drop it so new submissions aren't blocked
+        clearPendingJobTracking();
+      } else if (pendingJob.source === 'batch') {
+        setStatusMessage({
+          type: 'error',
+          message: `A batch job ("${pendingJob.fileName}") is still in progress — open the Batch screen to resume its tracking before submitting new jobs. Submitting the same media multiple times is charged separately.`
+        });
+        return;
+      } else if (pendingJob.fileName.toLowerCase() === selectedFile.name.toLowerCase()) {
+        setStatusMessage({
+          type: 'info',
+          message: `This file already has a ${pendingJob.type} job in progress — resuming it instead of submitting again. A new upload would be charged separately.`
+        });
+        resumePendingJob(pendingJob);
+        return;
+      } else {
+        setStatusMessage({
+          type: 'error',
+          message: `Another job is still in progress ("${pendingJob.fileName}"). Reload the page to resume its tracking before starting a new one — submitting the same media multiple times is charged separately.`
+        });
+        return;
+      }
+    }
+
     if (credits && credits.remaining === 0) {
       setShowCreditModal(true);
       return;
@@ -682,6 +759,29 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
       if (result.status === 'COMPLETED' && result.data) {
         handleCompletedResult(result);
       } else if (result.correlation_id) {
+        // Persist the job so tracking survives reloads, crashes, and session
+        // expiry — cleared once the result is delivered (or the job fails).
+        // The original File goes to IndexedDB so the page state (file info
+        // chips, selections) can be fully restored on resume.
+        storageService.savePendingJob({
+          correlationId: result.correlation_id,
+          type: fileType,
+          fileName: selectedFile.name,
+          language: fileType === 'transcription'
+            ? transcriptionOptions.language
+            : translationOptions.destinationLanguage,
+          model: fileType === 'transcription'
+            ? transcriptionOptions.model
+            : translationOptions.model,
+          format: fileType === 'transcription'
+            ? transcriptionOptions.format
+            : translationOptions.format,
+          submittedAt: Date.now(),
+        });
+        void pendingFileStore.savePendingFile(selectedFile).catch(() => {
+          // Quota/refusal is non-fatal — resume degrades to metadata-only
+        });
+        setResumedJob(null);
         setStatusMessage({ type: 'info', message: 'Task created, waiting for completion...' });
         isPollingMode = true;
         await pollForCompletion(result.correlation_id, fileType);
@@ -704,6 +804,10 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   };
 
   const handleCompletedResult = async (result: any) => {
+    // Result delivered — stop tracking the job
+    clearPendingJobTracking();
+    setResumedJob(null);
+
     let message = `${fileType === 'transcription' ? 'Transcription' : 'Translation'} completed successfully!`;
     if (typeof result.data.total_price === 'number' && result.data.total_price > 0) {
       message += ` (${result.data.total_price} credits used)`;
@@ -737,74 +841,207 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     }
   };
 
-  const pollForCompletion = async (correlationId: string, type: 'transcription' | 'translation') => {
-    const startTime = Date.now();
-    const pollingInterval = (config.pollingIntervalSeconds || 10) * 1000;
-    const timeoutMs = (config.pollingTimeoutSeconds || 7200) * 1000;
+  const pollForCompletion = async (correlationId: string, type: 'transcription' | 'translation', startedAt?: number) => {
+    // startedAt: for resumed jobs, count elapsed time from the original
+    // submission so the polling timeout still applies across reloads
+    const startTime = startedAt ?? Date.now();
+    const label = type === 'transcription' ? 'Transcription' : 'Translation';
+
+    const stopTracking = () => {
+      isPollingRef.current = false;
+      removeVisibilityHandler();
+      clearPollingTimeout();
+      setIsProcessing(false);
+      setAppProcessing(false);
+    };
+
+    const failJob = (message: string) => {
+      clearPendingJobTracking();
+      setResumedJob(null);
+      stopTracking();
+      setStatusMessage({ type: 'error', message });
+    };
 
     const poll = async (): Promise<void> => {
+      if (!isPollingRef.current || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
       try {
         const elapsedMs = Date.now() - startTime;
-        const elapsedSeconds = Math.floor(elapsedMs / 1000);
         setStatusMessage({
           type: 'info',
-          message: `${type === 'transcription' ? 'Transcription' : 'Translation'} in progress... (${elapsedSeconds}s elapsed)`
+          message: `${label} in progress... (${Math.floor(elapsedMs / 1000)}s elapsed)`
         });
 
         const result = type === 'transcription'
           ? await checkTranscriptionStatus(correlationId)
           : await checkTranslationStatus(correlationId);
 
+        if (!isPollingRef.current) return; // cancelled while the request was in flight
+
         if (result.status === 'COMPLETED' && result.data) {
-          await handleCompletedResult(result);
+          isPollingRef.current = false;
+          removeVisibilityHandler();
           clearPollingTimeout();
+          await handleCompletedResult(result);
           setIsProcessing(false);
           setAppProcessing(false);
           return;
-        } else if (result.status === 'ERROR') {
-          throw new Error(result.errors?.join(', ') || `${type} failed`);
-        } else if (result.status === 'PENDING' || result.status === 'CREATED') {
-          if (elapsedMs >= timeoutMs) {
-            throw new Error(`${type} timed out after ${Math.floor(timeoutMs / 60000)} minutes`);
+        }
+
+        if (result.status === 'ERROR') {
+          // Terminal server-side failure — no result will come
+          failJob(`${label} failed: ${result.errors?.join(', ') || 'server error'}`);
+          return;
+        }
+
+        if (result.status === 'PENDING' || result.status === 'CREATED') {
+          if (elapsedMs >= pollingTimeoutMs) {
+            // Give up tracking, but the job may still complete server-side —
+            // Recent Media is the safety net for the result
+            refreshCredits();
+            failJob(`${label} timed out after ${Math.floor(pollingTimeoutMs / 60000)} minutes. The job may still complete — check Recent Media for the result; credits are only charged for completed jobs.`);
+            return;
           }
-          pollingTimeoutRef.current = setTimeout(poll, pollingInterval);
-        }
-      } catch (error: any) {
-        clearPollingTimeout();
-        if (error.status === 401 || error.status === 403) {
-          // Session expired — reconnect prompt is shown by withAuthRetry
-          setIsProcessing(false);
-          setAppProcessing(false);
+          clearPollingTimeout();
+          pollingTimeoutRef.current = setTimeout(poll, pollingIntervalMs);
           return;
         }
+
+        failJob(`${label} failed: unexpected status "${result.status}" from server`);
+      } catch (error: any) {
+        if (!isPollingRef.current) return; // cancelled — leave state to the canceller
+
+        if (error.status === 401 || error.status === 403) {
+          // Session expired mid-poll. Keep the persisted job: the resume effect
+          // restarts tracking automatically once the user reconnects.
+          stopTracking();
+          setStatusMessage({
+            type: 'info',
+            message: 'Session expired — click Reconnect to resume tracking. Your job continues on the server and is not lost.'
+          });
+          return;
+        }
+
+        const elapsedMs = Date.now() - startTime;
+        if (elapsedMs >= pollingTimeoutMs) {
+          refreshCredits();
+          failJob(`${label} timed out after ${Math.floor(pollingTimeoutMs / 60000)} minutes. The job may still complete — check Recent Media for the result; credits are only charged for completed jobs.`);
+          return;
+        }
+
+        // Transient error (network glitch, 5xx, rate limit) — keep the job
+        // and keep retrying until the overall timeout
         setStatusMessage({
-          type: 'error',
-          message: `${type === 'transcription' ? 'Transcription' : 'Translation'} failed: ${error.message || 'Unknown error'}`
+          type: 'info',
+          message: `Connection issue while checking status — retrying in ${Math.round(pollingIntervalMs / 1000)}s...`
         });
-        setIsProcessing(false);
-        setAppProcessing(false);
+        clearPollingTimeout();
+        pollingTimeoutRef.current = setTimeout(poll, pollingIntervalMs);
+      } finally {
+        pollInFlightRef.current = false;
       }
     };
+
+    isPollingRef.current = true;
+
+    // Background tabs throttle setTimeout chains heavily, so polling can stall
+    // while hidden — catch up immediately whenever the tab becomes visible.
+    removeVisibilityHandler();
+    visibilityHandlerRef.current = () => {
+      if (document.visibilityState === 'visible' && isPollingRef.current) {
+        clearPollingTimeout();
+        poll();
+      }
+    };
+    document.addEventListener('visibilitychange', visibilityHandlerRef.current);
 
     poll();
   };
 
+  // ── Resume tracking of a persisted pending job ──
+  const resumePendingJob = async (job: PendingJob) => {
+    if (isPollingRef.current) return;
+    const minutesAgo = Math.max(1, Math.round((Date.now() - job.submittedAt) / 60000));
+    setResumedJob(job);
+    setFileType(job.type);
+    setIsProcessing(true);
+    setAppProcessing(true, job.type === 'transcription' ? 'Transcribing...' : 'Translating...');
+    setStatusMessage({
+      type: 'info',
+      message: `Resuming ${job.type} of "${job.fileName}" submitted ${minutesAgo} min ago. Do not re-upload this file — a new job would be charged separately.`
+    });
+    logger.info('MainScreen', `Resuming pending job ${job.correlationId} (${job.type}, submitted ${minutesAgo} min ago)`);
+
+    // Restore as much of the pre-reload page state as possible: the original
+    // File from IndexedDB (if it was stored) plus the persisted selections.
+    // Falls back to metadata-only when the File is unavailable.
+    try {
+      const storedFile = await pendingFileStore.getPendingFile();
+      if (storedFile && storedFile.name.toLowerCase() === job.fileName.toLowerCase()) {
+        setSelectedFile(storedFile);
+        if (job.type === 'transcription') {
+          setTranscriptionOptions(prev => ({
+            ...prev,
+            language: job.language || prev.language,
+            model: job.model || prev.model,
+            format: job.format || prev.format,
+          }));
+        } else {
+          setTranslationOptions(prev => ({
+            ...prev,
+            destinationLanguage: job.language || prev.destinationLanguage,
+            model: job.model || prev.model,
+            format: job.format || prev.format,
+          }));
+        }
+        // Re-populate the file info chips (duration, characters, …)
+        analyzeSelectedFile(storedFile);
+      }
+    } catch (error) {
+      logger.warn('MainScreen', 'Could not restore file state on resume', error);
+    }
+
+    pollForCompletion(job.correlationId, job.type, job.submittedAt);
+  };
+
+  // Resume pending jobs on mount (after reload/crash) and after reconnecting
+  // an expired session. This is what guarantees a completed-and-charged job is
+  // always delivered to the user, even if the page died mid-poll.
+  useEffect(() => {
+    if (!isAuthenticated || sessionExpired) return;
+    if (isPollingRef.current || isProcessing) return;
+    const job = storageService.getPendingJob();
+    if (!job || job.source === 'batch') return; // batch jobs resume on the Batch screen
+    if (Date.now() - job.submittedAt >= pollingTimeoutMs) {
+      // Stale beyond the tracking timeout — drop so new submissions aren't blocked
+      clearPendingJobTracking();
+      return;
+    }
+    resumePendingJob(job);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, sessionExpired]);
+
   // ── Generate the output filename for the processed result ──
   const generateResultFilename = (): string => {
-    if (!selectedFile || !fileType) return '';
+    if (!fileType) return '';
+
+    // After a resume (reload mid-job) the original File object is gone — fall
+    // back to the metadata persisted with the pending job
+    const sourceName = selectedFile?.name || resumedJob?.fileName;
+    if (!sourceName) return '';
 
     let languageCode = '';
     let languageName = '';
     let format = '';
 
     if (fileType === 'translation') {
-      languageCode = translationOptions.destinationLanguage;
-      format = translationOptions.format;
+      languageCode = translationOptions.destinationLanguage || resumedJob?.language || '';
+      format = translationOptions.format || resumedJob?.format || 'srt';
       const syncName = getTranslationLanguageNameSync(translationOptions.model, languageCode);
       languageName = syncName || languageCode;
     } else {
-      languageCode = transcriptionOptions.language;
-      format = transcriptionOptions.format;
+      languageCode = transcriptionOptions.language || resumedJob?.language || '';
+      format = transcriptionOptions.format || resumedJob?.format || 'srt';
       const syncName = getTranscriptionLanguageNameSync(transcriptionOptions.model, languageCode);
       languageName = syncName || languageCode;
     }
@@ -812,7 +1049,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     const filenamePattern = config.defaultFilenameFormat || '{filename}.{language_code}.{type}.{extension}';
     return generateFilename(
       filenamePattern,
-      selectedFile.name,
+      sourceName,
       languageCode,
       languageName,
       fileType,

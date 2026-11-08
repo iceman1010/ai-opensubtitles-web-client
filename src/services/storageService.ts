@@ -32,7 +32,43 @@ const CONFIG_KEY = 'ai_opensubtitles_config';
 const TOKEN_KEY = 'ai_opensubtitles_token';
 const TOKEN_EXPIRY_KEY = 'ai_opensubtitles_token_expiry';
 const REMEMBER_ME_KEY = 'ai_opensubtitles_remember_me';
+const PENDING_JOB_KEY = 'ai_opensubtitles_pending_job';
 const TOKEN_VALIDITY_HOURS = 6;
+
+// A server-side job (transcription/translation) that was submitted but whose
+// result has not been delivered yet. Persisted so the client can resume
+// polling after a reload, crash, or session expiry instead of orphaning the
+// job (which would charge the user on completion without ever showing the result).
+export interface PendingJob {
+  correlationId: string;
+  type: 'transcription' | 'translation';
+  fileName: string;
+  /** Output language code (transcription language / translation destination) */
+  language: string;
+  /** Model/API id used, for filename generation */
+  model: string;
+  /** Output subtitle format (srt/vtt/txt) */
+  format: string;
+  /** Date.now() at submission — used to discard stale jobs */
+  submittedAt: number;
+  /** Which screen submitted the job — each screen resumes only its own.
+   *  Absent = single-file screen (field added after first release). */
+  source?: 'single' | 'batch';
+}
+
+function isValidPendingJob(value: any): value is PendingJob {
+  return (
+    value &&
+    typeof value.correlationId === 'string' && value.correlationId.length > 0 &&
+    (value.type === 'transcription' || value.type === 'translation') &&
+    typeof value.fileName === 'string' &&
+    typeof value.language === 'string' &&
+    typeof value.model === 'string' &&
+    typeof value.format === 'string' &&
+    typeof value.submittedAt === 'number' && !isNaN(value.submittedAt) &&
+    (value.source === undefined || value.source === 'single' || value.source === 'batch')
+  );
+}
 
 class StorageService {
   getConfig(): AppConfig {
@@ -120,6 +156,38 @@ class StorageService {
       sessionStorage.setItem('session_id', id);
     }
     return id;
+  }
+
+  savePendingJob(job: PendingJob): void {
+    try {
+      localStorage.setItem(PENDING_JOB_KEY, JSON.stringify(job));
+    } catch (error) {
+      console.error('Failed to save pending job:', error);
+    }
+  }
+
+  getPendingJob(): PendingJob | null {
+    try {
+      const raw = localStorage.getItem(PENDING_JOB_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!isValidPendingJob(parsed)) {
+        this.clearPendingJob();
+        return null;
+      }
+      return parsed;
+    } catch {
+      this.clearPendingJob();
+      return null;
+    }
+  }
+
+  clearPendingJob(): void {
+    try {
+      localStorage.removeItem(PENDING_JOB_KEY);
+    } catch {
+      // ignore
+    }
   }
 }
 

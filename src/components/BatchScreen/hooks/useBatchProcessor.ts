@@ -3,6 +3,7 @@ import { QualityReport, ReadabilityReport, LanguageInfo } from '../../../service
 import { BatchFile, BatchSettings, BatchScreenConfig, BatchStats } from '../types';
 import { isVideoFile, isAudioFile } from '../../../utils/fileTypeUtils';
 import { resolveLanguageForApi } from '../../../utils/languageMapper';
+import { storageService, PendingJob } from '../../../services/storageService';
 
 interface BatchProcessorApi {
   initiateTranscription: (file: File | Blob, options: any) => Promise<any>;
@@ -11,6 +12,18 @@ interface BatchProcessorApi {
   checkTranslationStatus: (correlationId: string) => Promise<any>;
   downloadFile: (url: string) => Promise<any>;
 }
+
+type GenerateOutputFileNameFn = (
+  originalFileName: string,
+  type: 'transcription' | 'translation',
+  targetLanguage: string,
+  outputFormat: string,
+  translationModel: string,
+  transcriptionModel: string,
+  getTranslationLanguageNameSync: (model: string, code: string) => string | undefined,
+  getTranscriptionLanguageNameSync: (model: string, code: string) => string | undefined,
+  defaultFilenameFormat?: string,
+) => string;
 
 interface ProcessResult {
   content?: string;
@@ -73,12 +86,45 @@ export const useBatchProcessor = ({
     type: 'transcription' | 'translation',
     fileId: string,
     onUpdateProgress: (progress: number) => void,
+    startedAt?: number,
   ): Promise<any> => {
-    const startTime = Date.now();
+    // startedAt: for resumed jobs, count elapsed time from the original
+    // submission so the polling timeout still applies across reloads
+    const startTime = startedAt ?? Date.now();
 
     return new Promise((resolve, reject) => {
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      let settled = false;
+
+      const onVisible = () => {
+        // Background tabs throttle setTimeout chains heavily — catch up
+        // immediately whenever the tab becomes visible again
+        if (document.visibilityState === 'visible' && !settled && !shouldStopRef.current) {
+          if (timerId !== null) clearTimeout(timerId);
+          poll();
+        }
+      };
+
+      const settle = (fn: () => void) => {
+        settled = true;
+        if (timerId !== null) clearTimeout(timerId);
+        document.removeEventListener('visibilitychange', onVisible);
+        fn();
+      };
+
+      const scheduleNext = () => {
+        if (timerId !== null) clearTimeout(timerId);
+        timerId = setTimeout(poll, pollingIntervalMs);
+      };
+
       const poll = async () => {
-        if (shouldStopRef.current) { reject(new Error('Processing stopped by user')); return; }
+        if (settled) return;
+        if (shouldStopRef.current) {
+          // User stopped the batch — the job may still complete server-side and
+          // be charged, so KEEP the persisted job for later resume
+          settle(() => reject(new Error('Processing stopped by user')));
+          return;
+        }
 
         const elapsedMs = Date.now() - startTime;
         const elapsedSeconds = Math.floor(elapsedMs / 1000);
@@ -88,25 +134,52 @@ export const useBatchProcessor = ({
             ? await api.checkTranscriptionStatus(correlationId)
             : await api.checkTranslationStatus(correlationId);
 
+          if (settled) return;
+
           setAppProcessing(true, `${type.charAt(0).toUpperCase() + type.slice(1)} in progress... (${elapsedSeconds}s elapsed)`);
 
           if (result.status === 'COMPLETED') {
-            resolve(result);
+            // Result delivered — stop tracking the job
+            storageService.clearPendingJob();
+            settle(() => resolve(result));
           } else if (result.status === 'ERROR') {
-            reject(new Error(result.errors?.join(', ') || `${type} failed`));
+            // Terminal server-side failure — no result will come
+            storageService.clearPendingJob();
+            settle(() => reject(new Error(result.errors?.join(', ') || `${type} failed`)));
           } else if (result.status === 'TIMEOUT' || elapsedMs >= pollingTimeoutMs) {
-            reject(new Error(`${type} timed out`));
+            storageService.clearPendingJob();
+            settle(() => reject(new Error(`${type} timed out`)));
           } else {
             const progressBase = type === 'transcription' ? 25 : 50;
             const timeRatio = Math.min(elapsedMs / (5 * 60 * 1000), 1);
             const progressIncrement = timeRatio * 30;
             onUpdateProgress(Math.min(90, progressBase + progressIncrement));
-            setTimeout(poll, pollingIntervalMs);
+            scheduleNext();
           }
-        } catch (error) {
-          reject(error);
+        } catch (error: any) {
+          if (settled) return;
+
+          if (error.status === 401 || error.status === 403) {
+            // Session expired — KEEP the persisted job; tracking resumes
+            // automatically once the user reconnects
+            settle(() => reject(error));
+            return;
+          }
+
+          if (Date.now() - startTime >= pollingTimeoutMs) {
+            storageService.clearPendingJob();
+            settle(() => reject(new Error(`${type} timed out`)));
+            return;
+          }
+
+          // Transient error (network glitch, 5xx, rate limit) — keep the job
+          // and keep retrying until the overall timeout
+          scheduleNext();
         }
       };
+
+      document.addEventListener('visibilitychange', onVisible);
+
       poll();
     });
   }, [api, setAppProcessing, pollingIntervalMs, pollingTimeoutMs]);
@@ -171,6 +244,12 @@ export const useBatchProcessor = ({
     getTranslationLanguageNameSync: (model: string, code: string) => string | undefined,
     getTranscriptionLanguageNameSync: (model: string, code: string) => string | undefined,
   ): Promise<ProcessResult> => {
+    // Recovered pending-job entries have no File object — they are only ever
+    // tracked via resume, never re-submitted
+    if (!file.file) {
+      throw new Error(`Original file for "${file.name}" is no longer available — cannot re-submit`);
+    }
+
     let fileToProcess: File | Blob = file.file;
     const updateProgress = (pct: number) => {
       // progress updates are handled via setQueue in the main component
@@ -194,17 +273,34 @@ export const useBatchProcessor = ({
 
     const transcriptionApiLanguages = getTranscriptionLanguages(settings.transcriptionModel);
 
+    const transcriptionLanguage = resolveLanguageForApi(
+      file.selectedSourceLanguage || file.detectedLanguage?.ISO_639_1,
+      transcriptionApiLanguages,
+    );
+
     const initResult = await api.initiateTranscription(fileToProcess, {
-      language: resolveLanguageForApi(
-        file.selectedSourceLanguage || file.detectedLanguage?.ISO_639_1,
-        transcriptionApiLanguages,
-      ),
+      language: transcriptionLanguage,
       api: settings.transcriptionModel,
       returnContent: true,
     });
 
     if (initResult.status === 'ERROR') {
       throw new Error(initResult.errors?.join(', ') || 'Transcription initiation failed');
+    }
+
+    if (initResult.correlation_id) {
+      // Persist so tracking survives reloads, crashes, and session expiry —
+      // cleared once the result is delivered (or the job fails)
+      storageService.savePendingJob({
+        correlationId: initResult.correlation_id,
+        type: 'transcription',
+        source: 'batch',
+        fileName: file.name,
+        language: transcriptionLanguage || '',
+        model: settings.transcriptionModel,
+        format: settings.outputFormat,
+        submittedAt: Date.now(),
+      });
     }
 
     let transcriptionResult: any;
@@ -245,6 +341,19 @@ export const useBatchProcessor = ({
 
       if (translationInitResult.status === 'ERROR') {
         throw new Error(translationInitResult.errors?.join(', ') || 'Translation initiation failed');
+      }
+
+      if (translationInitResult.correlation_id) {
+        storageService.savePendingJob({
+          correlationId: translationInitResult.correlation_id,
+          type: 'translation',
+          source: 'batch',
+          fileName: file.name,
+          language: settings.targetLanguage,
+          model: settings.translationModel,
+          format: settings.outputFormat,
+          submittedAt: Date.now(),
+        });
       }
 
       let translationResult: any;
@@ -289,6 +398,10 @@ export const useBatchProcessor = ({
     getTranslationLanguageNameSync: (model: string, code: string) => string | undefined,
     getTranscriptionLanguageNameSync: (model: string, code: string) => string | undefined,
   ): Promise<ProcessResult> => {
+    if (!file.file) {
+      throw new Error(`Original file for "${file.name}" is no longer available — cannot re-submit`);
+    }
+
     setAppProcessing(true, `Initiating translation for ${file.name}...`);
 
     const standaloneTranslationApiLanguages = getTranslationLanguages(settings.translationModel);
@@ -305,6 +418,19 @@ export const useBatchProcessor = ({
 
     if (initResult.status === 'ERROR') {
       throw new Error(initResult.errors?.join(', ') || 'Translation initiation failed');
+    }
+
+    if (initResult.correlation_id) {
+      storageService.savePendingJob({
+        correlationId: initResult.correlation_id,
+        type: 'translation',
+        source: 'batch',
+        fileName: file.name,
+        language: settings.targetLanguage,
+        model: settings.translationModel,
+        format: settings.outputFormat,
+        submittedAt: Date.now(),
+      });
     }
 
     let translationResult: any;
@@ -456,6 +582,100 @@ export const useBatchProcessor = ({
     processingRef.current = false;
   }, []);
 
+  // ── Resume tracking of a persisted pending job from a previous session ──
+  // Called on mount (reload/crash) or after session reconnect. Recreates a
+  // queue entry from the persisted metadata (the original File object is gone)
+  // and delivers the result when the server-side job completes.
+  const resumePendingBatchJob = useCallback(async (
+    job: PendingJob,
+    setQueue: React.Dispatch<React.SetStateAction<BatchFile[]>>,
+    updateFileCredits: (fileId: string, credits: number) => void,
+    generateOutputFileNameFn: GenerateOutputFileNameFn,
+    getTranslationLanguageNameSync: (model: string, code: string) => string | undefined,
+    getTranscriptionLanguageNameSync: (model: string, code: string) => string | undefined,
+    onCreditsRefresh?: () => void,
+  ) => {
+    if (processingRef.current) return;
+
+    processingRef.current = true;
+    shouldStopRef.current = false;
+    setIsProcessing(true);
+    setCurrentFileIndex(0);
+    setBatchStats({ startTime: new Date(), endTime: null, totalFilesProcessed: 1, successfulFiles: 0 });
+    setAppProcessing(true, `Resuming pending job: ${job.fileName}...`);
+
+    const entryId = `recovered-${job.correlationId}`;
+
+    // Replace any stale recovered entry for the same job (e.g. one left in
+    // error state by an earlier session-expired resume attempt)
+    setQueue(prev => [
+      ...prev.filter(f => f.id !== entryId),
+      {
+        id: entryId,
+        name: job.fileName,
+        type: job.type,
+        status: 'processing' as const,
+        progress: 10,
+      },
+    ]);
+
+    try {
+      const result = await pollForCompletion(job.correlationId, job.type, entryId, () => {}, job.submittedAt);
+
+      let outputContent = result.data?.return_content;
+      if (!outputContent && result.data?.url) {
+        const dl = await api.downloadFile(result.data.url);
+        if (dl.success && dl.content) outputContent = dl.content;
+      }
+
+      if (typeof result.data?.total_price === 'number' && result.data.total_price > 0) {
+        updateFileCredits(entryId, result.data.total_price);
+      }
+
+      const outputFileName = generateOutputFileNameFn(
+        job.fileName,
+        job.type,
+        job.language,
+        job.format,
+        job.type === 'translation' ? job.model : '',
+        job.type === 'transcription' ? job.model : '',
+        getTranslationLanguageNameSync,
+        getTranscriptionLanguageNameSync,
+        config.defaultFilenameFormat,
+      );
+
+      setQueue(prev => prev.map(f => f.id === entryId ? {
+        ...f,
+        status: 'completed' as const,
+        progress: 100,
+        outputContent,
+        outputFileName,
+        ...extractQuality(result.data),
+      } : f));
+
+      setBatchStats(prev => ({ ...prev, endTime: new Date(), successfulFiles: 1 }));
+      onCreditsRefresh?.();
+      setShowCompletionSummary(true);
+    } catch (error: any) {
+      const { logger } = await import('../../../utils/errorLogger');
+      logger.error('BatchScreen', `Failed to resume pending job "${job.fileName}"`, error);
+      const sessionExpired = error.status === 401 || error.status === 403;
+      setQueue(prev => prev.map(f => f.id === entryId ? {
+        ...f,
+        status: 'error' as const,
+        error: sessionExpired
+          ? 'Session expired — the job continues on the server and tracking will resume automatically after reconnecting'
+          : (error.message || 'Failed to resume pending job'),
+      } : f));
+      setBatchStats(prev => ({ ...prev, endTime: new Date() }));
+    } finally {
+      setIsProcessing(false);
+      setCurrentFileIndex(-1);
+      processingRef.current = false;
+      setTimeout(() => setAppProcessing(false), 1500);
+    }
+  }, [api, setAppProcessing, pollForCompletion, config.defaultFilenameFormat]);
+
   return {
     isProcessing,
     currentFileIndex,
@@ -468,5 +688,6 @@ export const useBatchProcessor = ({
     updateBatchSettingsRef,
     startBatchProcessing,
     stopBatchProcessing,
+    resumePendingBatchJob,
   };
 };

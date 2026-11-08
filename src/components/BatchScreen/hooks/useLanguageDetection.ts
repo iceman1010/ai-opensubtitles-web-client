@@ -125,6 +125,8 @@ export const useLanguageDetection = ({
         try {
           const fileStillInQueue = queueRef.current.find(f => f.id === file.id);
           if (!fileStillInQueue) continue;
+          // Recovered pending-job entries have no File object and can't be processed
+          if (!file.file) continue;
 
           let fileToProcess: File | Blob = file.file;
 

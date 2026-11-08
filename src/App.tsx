@@ -15,6 +15,7 @@ import Support from './components/Support';
 import SEO from './components/SEO';
 import ProtectedRoute from './components/ProtectedRoute';
 import ChangelogModal from './components/ChangelogModal';
+import ErrorBoundary from './components/ErrorBoundary';
 import { APIProvider, useAPI } from './contexts/APIContext';
 import { storageService, AppConfig } from './services/storageService';
 import { activityTracker } from './utils/activityTracker';
@@ -101,11 +102,13 @@ function App() {
     <HelmetProvider>
       <Router basename={basePath}>
         <APIProvider>
-          <AppContent
-            config={config}
-            setConfig={setConfig}
-            hasCredentials={hasCredentials}
-          />
+          <ErrorBoundary>
+            <AppContent
+              config={config}
+              setConfig={setConfig}
+              hasCredentials={hasCredentials}
+            />
+          </ErrorBoundary>
         </APIProvider>
       </Router>
     </HelmetProvider>

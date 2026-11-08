@@ -12,6 +12,7 @@ import { getLanguagesForModel, autoSelectSourceLanguage, computeEstimatedCost, c
 import { useQueueManager } from './hooks/useQueueManager';
 import { useLanguageDetection } from './hooks/useLanguageDetection';
 import { useBatchProcessor } from './hooks/useBatchProcessor';
+import { storageService } from '../../services/storageService';
 import { FileQueueList } from './components/FileQueueList';
 import { BatchSettingsPanel } from './components/BatchSettingsPanel';
 import { ProcessingControls } from './components/ProcessingControls';
@@ -43,6 +44,7 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
   const [previewFileName, setPreviewFileName] = useState<string>('');
   const [qualityReportFile, setQualityReportFile] = useState<BatchFile | null>(null);
   const [servicesInfo, setServicesInfo] = useState<ServicesInfo | null>(null);
+  const [pendingJobNotice, setPendingJobNotice] = useState<string | null>(null);
 
   const queueManager = useQueueManager({
     config,
@@ -334,6 +336,22 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
   }, [langDetection, queueManager.setDetectedLanguageForFile, batchSettings.transcriptionModel, batchSettings.translationModel, api.transcriptionInfo, api.translationInfo]);
 
   const handleStartProcessing = useCallback(() => {
+    // ── Re-submission guard ──
+    // Never start a new batch while a previous job is still pending: each
+    // completed job is charged separately.
+    const job = storageService.getPendingJob();
+    if (job && job.source === 'batch') {
+      if (Date.now() - job.submittedAt >= (config.pollingTimeoutSeconds || 7200) * 1000) {
+        // Stale beyond the tracking timeout — drop so new batches aren't blocked
+        storageService.clearPendingJob();
+      } else if (!processor.isProcessing) {
+        setPendingJobNotice(
+          `A previous batch job ("${job.fileName}") is still in progress and its tracking will resume automatically — wait for it to finish before starting a new batch. Re-submitting the same media is charged separately.`
+        );
+        return;
+      }
+    }
+    setPendingJobNotice(null);
     processor.startBatchProcessing(
       queueManager.queue,
       validateLanguageSelection,
@@ -344,7 +362,31 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
       (model, code) => api.getTranslationLanguageNameSync(model, code) ?? undefined,
       (model, code) => api.getTranscriptionLanguageNameSync(model, code) ?? undefined,
     );
-  }, [processor, queueManager.queue, queueManager.updateFileCredits, queueManager.resetCreditTracking, queueManager.setQueue, api.getTranslationLanguageNameSync, api.getTranscriptionLanguageNameSync]);
+  }, [processor, queueManager.queue, queueManager.updateFileCredits, queueManager.resetCreditTracking, queueManager.setQueue, api.getTranslationLanguageNameSync, api.getTranscriptionLanguageNameSync, config.pollingTimeoutSeconds]);
+
+  // Resume tracking of a batch job left pending by a previous session
+  // (reload, crash, or session expiry) — delivers the result instead of
+  // orphaning a job that will still be charged on completion.
+  useEffect(() => {
+    if (!api.isAuthenticated || api.sessionExpired) return;
+    if (processor.isProcessing) return;
+    const job = storageService.getPendingJob();
+    if (!job || job.source !== 'batch') return;
+    if (Date.now() - job.submittedAt >= (config.pollingTimeoutSeconds || 7200) * 1000) {
+      storageService.clearPendingJob();
+      return;
+    }
+    processor.resumePendingBatchJob(
+      job,
+      queueManager.setQueue,
+      queueManager.updateFileCredits,
+      generateOutputFileName,
+      (model, code) => api.getTranslationLanguageNameSync(model, code) ?? undefined,
+      (model, code) => api.getTranscriptionLanguageNameSync(model, code) ?? undefined,
+      () => api.refreshCredits(),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api.isAuthenticated, api.sessionExpired, processor.isProcessing]);
 
   useEffect(() => {
     return () => {
@@ -426,6 +468,17 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
           onTranscriptionModelChange={handleManualTranscriptionModelChange}
           onTranslationModelChange={handleManualTranslationModelChange}
         />
+      )}
+
+      {pendingJobNotice && (
+        <div
+          className="status-message error"
+          style={{ cursor: 'pointer' }}
+          onClick={() => setPendingJobNotice(null)}
+          title="Click to dismiss"
+        >
+          {pendingJobNotice}
+        </div>
       )}
 
       <ProcessingControls

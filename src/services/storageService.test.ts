@@ -80,4 +80,69 @@ describe('StorageService', () => {
       expect(storageService.getSessionId()).toBe('existing-id');
     });
   });
+
+  describe('pendingJob', () => {
+    const validJob = {
+      correlationId: 'corr-123',
+      type: 'transcription' as const,
+      fileName: 'video.mp4',
+      language: 'en',
+      model: 'whisper',
+      format: 'srt',
+      submittedAt: Date.now(),
+    };
+
+    it('returns null when nothing stored', () => {
+      expect(storageService.getPendingJob()).toBeNull();
+    });
+
+    it('saves and retrieves a pending job', () => {
+      storageService.savePendingJob(validJob);
+      expect(storageService.getPendingJob()).toEqual(validJob);
+    });
+
+    it('clearPendingJob removes the stored job', () => {
+      storageService.savePendingJob(validJob);
+      storageService.clearPendingJob();
+      expect(storageService.getPendingJob()).toBeNull();
+    });
+
+    it('returns null and clears on invalid JSON', () => {
+      localStorage.setItem('ai_opensubtitles_pending_job', '{not json');
+      expect(storageService.getPendingJob()).toBeNull();
+      expect(localStorage.getItem('ai_opensubtitles_pending_job')).toBeNull();
+    });
+
+    it('returns null and clears on malformed job shape', () => {
+      localStorage.setItem(
+        'ai_opensubtitles_pending_job',
+        JSON.stringify({ correlationId: '', type: 'transcription' })
+      );
+      expect(storageService.getPendingJob()).toBeNull();
+      expect(localStorage.getItem('ai_opensubtitles_pending_job')).toBeNull();
+    });
+
+    it('rejects an unknown job type', () => {
+      localStorage.setItem(
+        'ai_opensubtitles_pending_job',
+        JSON.stringify({ ...validJob, type: 'something-else' })
+      );
+      expect(storageService.getPendingJob()).toBeNull();
+    });
+
+    it('accepts a job with source single or batch', () => {
+      storageService.savePendingJob({ ...validJob, source: 'batch' });
+      expect(storageService.getPendingJob()?.source).toBe('batch');
+      storageService.savePendingJob({ ...validJob, source: 'single' });
+      expect(storageService.getPendingJob()?.source).toBe('single');
+    });
+
+    it('rejects an unknown source', () => {
+      localStorage.setItem(
+        'ai_opensubtitles_pending_job',
+        JSON.stringify({ ...validJob, source: 'other' })
+      );
+      expect(storageService.getPendingJob()).toBeNull();
+    });
+  });
 });

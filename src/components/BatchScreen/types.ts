@@ -4,7 +4,8 @@ export type { LanguageInfo, DetectedLanguage, ServicesInfo };
 
 export interface BatchFile {
   id: string;
-  file: File;
+  /** Undefined for recovered pending-job entries recreated after a reload */
+  file?: File;
   name: string;
   type: 'transcription' | 'translation';
   status: 'pending' | 'detecting' | 'processing' | 'completed' | 'error' | 'skipped';

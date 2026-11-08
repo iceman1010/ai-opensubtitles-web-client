@@ -67,7 +67,7 @@ export const useQueueManager = ({
 
     setQueue(prev => {
       const isDuplicate = prev.some(f =>
-        f.file.name === file.name && f.file.size === file.size && f.file.lastModified === file.lastModified,
+        f.file?.name === file.name && f.file?.size === file.size && f.file?.lastModified === file.lastModified,
       );
       if (isDuplicate) {
         setAppProcessing(true, 'Duplicate file skipped');
