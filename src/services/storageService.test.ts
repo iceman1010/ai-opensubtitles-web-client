@@ -144,5 +144,184 @@ describe('StorageService', () => {
       );
       expect(storageService.getPendingJob()).toBeNull();
     });
+
+    it('round-trips display metadata (fileSize, duration, subtitleCounts)', () => {
+      storageService.savePendingJob({
+        ...validJob,
+        source: 'batch',
+        fileSize: 12345,
+        duration: 90,
+        subtitleCounts: { characterCount: 4200 },
+      });
+      const job = storageService.getPendingJob();
+      expect(job?.fileSize).toBe(12345);
+      expect(job?.duration).toBe(90);
+      expect(job?.subtitleCounts?.characterCount).toBe(4200);
+    });
+  });
+
+  describe('batchSettings', () => {
+    const validSettings = {
+      transcriptionModel: 'whisper',
+      translationModel: 'gpt',
+      targetLanguage: 'cs',
+      outputFormat: 'srt',
+      workflowMode: 'transcribe-only' as const,
+      abortOnError: true,
+    };
+
+    it('returns null when nothing stored', () => {
+      expect(storageService.getBatchSettings()).toBeNull();
+    });
+
+    it('saves and retrieves batch settings', () => {
+      storageService.saveBatchSettings(validSettings);
+      expect(storageService.getBatchSettings()).toEqual(validSettings);
+    });
+
+    it('clearBatchSettings removes the stored settings', () => {
+      storageService.saveBatchSettings(validSettings);
+      storageService.clearBatchSettings();
+      expect(storageService.getBatchSettings()).toBeNull();
+    });
+
+    it('returns null and clears on invalid JSON', () => {
+      localStorage.setItem('ai_opensubtitles_batch_settings', '{not json');
+      expect(storageService.getBatchSettings()).toBeNull();
+      expect(localStorage.getItem('ai_opensubtitles_batch_settings')).toBeNull();
+    });
+
+    it('rejects an unknown workflow mode', () => {
+      localStorage.setItem(
+        'ai_opensubtitles_batch_settings',
+        JSON.stringify({ ...validSettings, workflowMode: 'magic' })
+      );
+      expect(storageService.getBatchSettings()).toBeNull();
+    });
+  });
+
+  describe('batchQueueSnapshot', () => {
+    const validItem = {
+      id: '1699999999999-0.123',
+      name: 'video.mp4',
+      type: 'transcription' as const,
+      status: 'completed' as const,
+      outputFileName: 'video.srt',
+      resultUrl: 'https://example.com/results/abc.srt',
+    };
+
+    it('returns empty array when nothing stored', () => {
+      expect(storageService.getBatchQueueSnapshot()).toEqual([]);
+    });
+
+    it('saves and retrieves a snapshot', () => {
+      storageService.saveBatchQueueSnapshot([
+        validItem,
+        { id: '2', name: 'sub.srt', type: 'translation', status: 'skipped' },
+      ]);
+      const snapshot = storageService.getBatchQueueSnapshot();
+      expect(snapshot).toHaveLength(2);
+      expect(snapshot[0].resultUrl).toBe(validItem.resultUrl);
+      expect(snapshot[1].status).toBe('skipped');
+    });
+
+    it('saving an empty list clears the snapshot', () => {
+      storageService.saveBatchQueueSnapshot([validItem]);
+      storageService.saveBatchQueueSnapshot([]);
+      expect(localStorage.getItem('ai_opensubtitles_batch_queue')).toBeNull();
+    });
+
+    it('clearBatchQueueSnapshot removes the stored snapshot', () => {
+      storageService.saveBatchQueueSnapshot([validItem]);
+      storageService.clearBatchQueueSnapshot();
+      expect(storageService.getBatchQueueSnapshot()).toEqual([]);
+    });
+
+    it('returns empty and clears on invalid JSON', () => {
+      localStorage.setItem('ai_opensubtitles_batch_queue', '{not json');
+      expect(storageService.getBatchQueueSnapshot()).toEqual([]);
+      expect(localStorage.getItem('ai_opensubtitles_batch_queue')).toBeNull();
+    });
+
+    it('drops invalid items and keeps valid ones', () => {
+      localStorage.setItem(
+        'ai_opensubtitles_batch_queue',
+        JSON.stringify([
+          validItem,
+          { id: '', name: 'broken.mp4', type: 'transcription', status: 'pending' },
+          { id: '3', name: 'bad-status.mp4', type: 'transcription', status: 'weird' },
+        ])
+      );
+      const snapshot = storageService.getBatchQueueSnapshot();
+      expect(snapshot).toHaveLength(1);
+      expect(snapshot[0].id).toBe(validItem.id);
+      // The cleaned-up remainder is persisted back
+      expect(JSON.parse(localStorage.getItem('ai_opensubtitles_batch_queue')!)).toHaveLength(1);
+    });
+  });
+
+  describe('singleFileDraft', () => {
+    const validDraft = {
+      fileName: 'video.mp4',
+      fileSize: 9999,
+      type: 'transcription' as const,
+      transcriptionOptions: { language: 'en', model: 'whisper', format: 'srt' },
+      duration: 120,
+      detectionCorrelationId: 'det-456',
+      detectionStartedAt: Date.now() - 5000,
+      updatedAt: Date.now(),
+    };
+
+    it('returns null when nothing stored', () => {
+      expect(storageService.getSingleFileDraft()).toBeNull();
+    });
+
+    it('saves and retrieves a draft', () => {
+      storageService.saveSingleFileDraft(validDraft);
+      const draft = storageService.getSingleFileDraft();
+      expect(draft?.fileName).toBe('video.mp4');
+      expect(draft?.detectionCorrelationId).toBe('det-456');
+      expect(draft?.transcriptionOptions?.model).toBe('whisper');
+    });
+
+    it('round-trips a completed detection result', () => {
+      storageService.saveSingleFileDraft({
+        ...validDraft,
+        detectionCorrelationId: undefined,
+        detectionStartedAt: undefined,
+        detectedLanguage: { name: 'Czech', native: 'čeština', ISO_639_1: 'cs' },
+      });
+      const draft = storageService.getSingleFileDraft();
+      expect(draft?.detectedLanguage?.ISO_639_1).toBe('cs');
+      expect(draft?.detectionCorrelationId).toBeUndefined();
+    });
+
+    it('clearSingleFileDraft removes the stored draft', () => {
+      storageService.saveSingleFileDraft(validDraft);
+      storageService.clearSingleFileDraft();
+      expect(storageService.getSingleFileDraft()).toBeNull();
+    });
+
+    it('returns null and clears on invalid JSON', () => {
+      localStorage.setItem('ai_opensubtitles_single_draft', '{not json');
+      expect(storageService.getSingleFileDraft()).toBeNull();
+      expect(localStorage.getItem('ai_opensubtitles_single_draft')).toBeNull();
+    });
+
+    it('rejects a draft without a file name', () => {
+      localStorage.setItem(
+        'ai_opensubtitles_single_draft',
+        JSON.stringify({ ...validDraft, fileName: '' })
+      );
+      expect(storageService.getSingleFileDraft()).toBeNull();
+    });
+
+    it('rejects a malformed detectedLanguage', () => {
+      localStorage.setItem(
+        'ai_opensubtitles_single_draft',
+        JSON.stringify({ ...validDraft, detectedLanguage: { name: 123 } })
+      );
+      expect(storageService.getSingleFileDraft()).toBeNull();
+    });
   });
 });

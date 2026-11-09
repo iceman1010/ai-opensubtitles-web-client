@@ -106,7 +106,9 @@ export const FileQueueList: React.FC<FileQueueListProps> = ({
                          file.status === 'processing' || file.status === 'detecting' ? 'var(--accent-color)' :
                          'var(--text-secondary)',
                 }}>{file.status}</span>
+                {file.restored && ' | from previous session'}
                 {file.detectedLanguage && ` | Language: ${file.detectedLanguage.native || file.detectedLanguage.name}`}
+                {file.selectedSourceLanguage && !file.detectedLanguage && ` | Language: ${file.selectedSourceLanguage}`}
                 {file.progress !== undefined && file.status === 'processing' && ` | Progress: ${file.progress}%`}
                 {file.creditsUsed !== undefined && file.creditsUsed > 0 && ` | Credits: ${file.creditsUsed}`}
                 {file.quality && (
@@ -119,7 +121,11 @@ export const FileQueueList: React.FC<FileQueueListProps> = ({
                     )}
                   </>
                 )}
-                {file.file && <>{' | '}{formatFileSize(file.file.size)}</>}
+                {(file.file?.size ?? file.fileSize) !== undefined && (
+                  <>{' | '}{formatFileSize((file.file?.size ?? file.fileSize)!)}</>
+                )}
+                {file.duration !== undefined && ` | Duration: ${Math.round(file.duration)}s`}
+                {file.characterCount !== undefined && ` | ${file.characterCount} characters`}
               </div>
 
               {file.status === 'processing' && file.progress !== undefined && (
@@ -139,7 +145,7 @@ export const FileQueueList: React.FC<FileQueueListProps> = ({
                 </div>
               )}
 
-              {file.type === 'translation' && contextTranslationInfo && batchSettings.translationModel && (
+              {file.type === 'translation' && !file.restored && contextTranslationInfo && batchSettings.translationModel && (
                 <div style={{ marginTop: '8px' }}>
                   <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>
                     Source Language:
@@ -163,7 +169,7 @@ export const FileQueueList: React.FC<FileQueueListProps> = ({
                 </div>
               )}
 
-              {file.type === 'transcription' && contextTranscriptionInfo && batchSettings.transcriptionModel && (
+              {file.type === 'transcription' && !file.restored && contextTranscriptionInfo && batchSettings.transcriptionModel && (
                 <div style={{ marginTop: '8px' }}>
                   <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>
                     Source Language:
@@ -203,7 +209,7 @@ export const FileQueueList: React.FC<FileQueueListProps> = ({
                 </button>
               )}
 
-              {file.status === 'completed' && file.outputContent && (
+              {file.status === 'completed' && (file.outputContent || file.resultUrl) && (
                 <button
                   onClick={() => onDownload(file)}
                   style={{
@@ -217,7 +223,15 @@ export const FileQueueList: React.FC<FileQueueListProps> = ({
                 </button>
               )}
 
-              {file.error && <div style={{ fontSize: '12px', color: 'var(--danger-color)', marginTop: '4px' }}>Error: {file.error}</div>}
+              {file.error && (
+                <div style={{
+                  fontSize: '12px', marginTop: '4px',
+                  color: file.status === 'skipped' ? 'var(--text-secondary)' : 'var(--danger-color)',
+                  fontStyle: file.status === 'skipped' ? 'italic' : 'normal',
+                }}>
+                  {file.status === 'skipped' ? 'ⓘ ' : 'Error: '}{file.error}
+                </div>
+              )}
             </div>
 
             {!isProcessing && (

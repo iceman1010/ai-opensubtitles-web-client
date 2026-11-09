@@ -16,8 +16,7 @@ import SubtitlePreviewModal from './SubtitlePreviewModal';
 import QualityReportModal from './QualityReportModal';
 import { isVideoFile, isAudioFile, isSubtitleFile, isAudioVideoFile } from '../utils/fileTypeUtils';
 import { consolidateLanguages, getBestVariantForApi } from '../utils/languageMapper';
-import { storageService, PendingJob } from '../services/storageService';
-import { pendingFileStore } from '../services/pendingFileStore';
+import { storageService, PendingJob, SingleFileDraft } from '../services/storageService';
 
 interface QualitySummary {
   quality?: QualityReport;
@@ -119,6 +118,22 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   // resumedJob holds the persisted job metadata when we're tracking a job that
   // was submitted in a previous page session (selectedFile is gone by then).
   const [resumedJob, setResumedJob] = useState<PendingJob | null>(null);
+  // ── Pre-submission draft tracking (file staged / language detection) ──
+  // resumedDraft holds the persisted draft when the page was reloaded BEFORE
+  // anything was submitted. Restores everything except the File object, which
+  // the user must re-pick (a same-name re-pick merges with the draft).
+  const [resumedDraft, setResumedDraft] = useState<SingleFileDraft | null>(null);
+  // True while polling a language-detection job resumed from a previous
+  // session. Distinct from isDetectingLanguage: the file selector must stay
+  // usable so the user can re-pick the file while the server finishes.
+  const [isResumingDetection, setIsResumingDetection] = useState(false);
+  // Cancels stale detection poll chains (bumped on a new detection or when a
+  // different file is selected while a resumed poll is still running)
+  const detectionPollTokenRef = useRef(0);
+  const detectionStartedAtRef = useRef<number | null>(null);
+  // Set once a job's result was delivered for the current file — stops the
+  // draft writer from re-creating a "re-pick to continue" draft afterwards
+  const jobCompletedRef = useRef(false);
   const isPollingRef = useRef(false);
   const pollInFlightRef = useRef(false);
   const visibilityHandlerRef = useRef<(() => void) | null>(null);
@@ -139,10 +154,9 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     }
   };
 
-  // Clear both halves of the pending-job tracking (metadata + stored File)
+  // Clear the pending-job tracking metadata
   const clearPendingJobTracking = () => {
     storageService.clearPendingJob();
-    void pendingFileStore.clearPendingFile();
   };
 
   const removeVisibilityHandler = () => {
@@ -231,43 +245,56 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     onProcessingStateChange?.(isProcessing);
   }, [isProcessing, onProcessingStateChange]);
 
+  // Default transcription selection from context (preferred engine or first)
+  const applyDefaultTranscriptionOptions = () => {
+    if (!contextTranscriptionInfo || contextTranscriptionInfo.apis.length === 0) return;
+    const preferredEngine = configFromContext?.preferredTranscriptionEngine;
+    const defaultModel = preferredEngine && contextTranscriptionInfo.apis.includes(preferredEngine)
+      ? preferredEngine
+      : contextTranscriptionInfo.apis[0];
+    setTranscriptionOptions(prev => ({ ...prev, model: defaultModel }));
+    loadTranscriptionLanguages(defaultModel);
+  };
+
   // Initialize transcription options from context
   useEffect(() => {
-    if (contextTranscriptionInfo) {
-      if (contextTranscriptionInfo.apis.length > 0) {
-        const preferredEngine = configFromContext?.preferredTranscriptionEngine;
-        const defaultModel = preferredEngine && contextTranscriptionInfo.apis.includes(preferredEngine)
-          ? preferredEngine
-          : contextTranscriptionInfo.apis[0];
-        setTranscriptionOptions(prev => ({ ...prev, model: defaultModel }));
-        loadTranscriptionLanguages(defaultModel);
-      }
-    }
+    // While tracking a resumed job or draft, keep the restored
+    // model/language/format — the default selection below would clobber them
+    if (resumedJob || resumedDraft) return;
+    applyDefaultTranscriptionOptions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextTranscriptionInfo]);
 
-  useEffect(() => {
-    if (translationInfo) {
-      setAvailableTranslationApis(translationInfo.apis);
-      if (translationInfo.apis.length > 0) {
-        const preferredModel = configFromContext?.preferredTranslationModel;
-        const defaultModel = preferredModel && translationInfo.apis.includes(preferredModel)
-          ? preferredModel
-          : translationInfo.apis[0];
-        setTranslationOptions(prev => {
-          const next = { ...prev, model: defaultModel };
-          if (defaultModel === preferredModel && configFromContext?.preferredTranslationLanguage) {
-            const consolidated = consolidateLanguages(translationInfo.languages);
-            const lang = consolidated.find(l =>
-              l.id === configFromContext.preferredTranslationLanguage && l.id !== 'auto-detect'
-            );
-            const bestVariant = lang ? getBestVariantForApi(lang, defaultModel) : null;
-            if (bestVariant) next.destinationLanguage = bestVariant;
-          }
-          return next;
-        });
-        loadLanguagesForTranslationModel(defaultModel, translationInfo);
+  // Default translation selection from context (preferred model or first,
+  // plus the preferred target-language variant)
+  const applyDefaultTranslationOptions = () => {
+    if (!translationInfo || translationInfo.apis.length === 0) return;
+    setAvailableTranslationApis(translationInfo.apis);
+    const preferredModel = configFromContext?.preferredTranslationModel;
+    const defaultModel = preferredModel && translationInfo.apis.includes(preferredModel)
+      ? preferredModel
+      : translationInfo.apis[0];
+    setTranslationOptions(prev => {
+      const next = { ...prev, model: defaultModel };
+      if (defaultModel === preferredModel && configFromContext?.preferredTranslationLanguage) {
+        const consolidated = consolidateLanguages(translationInfo.languages);
+        const lang = consolidated.find(l =>
+          l.id === configFromContext.preferredTranslationLanguage && l.id !== 'auto-detect'
+        );
+        const bestVariant = lang ? getBestVariantForApi(lang, defaultModel) : null;
+        if (bestVariant) next.destinationLanguage = bestVariant;
       }
-    }
+      return next;
+    });
+    loadLanguagesForTranslationModel(defaultModel, translationInfo);
+  };
+
+  useEffect(() => {
+    // While tracking a resumed job or draft, keep the restored
+    // model/language/format — the default selection below would clobber them
+    if (resumedJob || resumedDraft) return;
+    applyDefaultTranslationOptions();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [translationInfo]);
 
   const loadTranscriptionLanguages = async (model: string) => {
@@ -293,6 +320,9 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   const detectLanguageForFile = async () => {
     if (!selectedFile || isDetectingLanguage) return;
 
+    // Supersede any resumed detection poll chain from a previous session
+    detectionPollTokenRef.current++;
+    detectionStartedAtRef.current = Date.now();
     setIsDetectingLanguage(true);
     setDetectedLanguage(null);
     setShowLanguageDetectionResult(false);
@@ -356,12 +386,18 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     }
   };
 
-  const pollLanguageDetection = async (correlationId: string) => {
-    const startTime = Date.now();
+  const pollLanguageDetection = async (correlationId: string, startedAt?: number) => {
+    // startedAt: for a detection resumed after a reload, count elapsed time
+    // from the original initiation so the same ~60s budget still applies
+    const startTime = startedAt ?? Date.now();
+    // Resumed polls are cancellable: a newer detection or the selection of a
+    // different file bumps the token and this chain stops silently
+    const token = detectionPollTokenRef.current;
+    const hardLimitMs = startedAt !== undefined ? 60000 : (config.pollingTimeoutSeconds || 7200) * 1000;
     const pollingInterval = (config.pollingIntervalSeconds || 10) * 1000;
-    const timeoutMs = (config.pollingTimeoutSeconds || 7200) * 1000;
 
     const poll = async () => {
+      if (token !== detectionPollTokenRef.current) return;
       try {
         const elapsedMs = Date.now() - startTime;
         const elapsedSeconds = Math.floor(elapsedMs / 1000);
@@ -370,6 +406,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
 
         const result = await checkLanguageDetectionStatus(correlationId);
 
+        if (token !== detectionPollTokenRef.current) return;
         if (result.status === 'COMPLETED' && result.data?.language) {
           await handleDetectedLanguage(result.data.language);
           setLanguageDetectionCorrelationId(null);
@@ -377,15 +414,17 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
           throw new Error(result.errors?.join(', ') || 'Language detection failed');
         } else if (result.status === 'TIMEOUT') {
           throw new Error('Language detection timed out');
-        } else if (elapsedMs >= timeoutMs) {
-          throw new Error(`Language detection timed out after ${Math.floor(timeoutMs / 60000)} minutes`);
+        } else if (elapsedMs >= hardLimitMs) {
+          throw new Error(`Language detection timed out after ${Math.floor(hardLimitMs / 60000)} minutes`);
         } else {
           setTimeout(poll, pollingInterval);
         }
       } catch (error: any) {
+        if (token !== detectionPollTokenRef.current) return;
         if (error.status === 401 || error.status === 403) {
           // Session expired — reconnect prompt is shown by withAuthRetry
           setIsDetectingLanguage(false);
+          setIsResumingDetection(false);
           setLanguageDetectionCorrelationId(null);
           setAppProcessing(false);
           clearLanguageDetectionTimeout();
@@ -397,6 +436,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
           message: `Language detection failed: ${error instanceof Error ? error.message : 'Unknown error'}`
         });
         setIsDetectingLanguage(false);
+        setIsResumingDetection(false);
         setLanguageDetectionCorrelationId(null);
         setAppProcessing(false);
         clearLanguageDetectionTimeout();
@@ -410,7 +450,22 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     setDetectedLanguage(language);
     setShowLanguageDetectionResult(true);
     setIsDetectingLanguage(false);
+    setIsResumingDetection(false);
+    detectionStartedAtRef.current = null;
     clearLanguageDetectionTimeout();
+
+    // Keep the persisted draft in sync so a later reload doesn't try to
+    // resume a detection job that already finished
+    const draft = storageService.getSingleFileDraft();
+    if (draft) {
+      storageService.saveSingleFileDraft({
+        ...draft,
+        detectedLanguage: { name: language.name, native: language.native, ISO_639_1: language.ISO_639_1 },
+        detectionCorrelationId: undefined,
+        detectionStartedAt: undefined,
+        updatedAt: Date.now(),
+      });
+    }
 
     setStatusMessage({ type: 'success', message: `Language detected: ${language.name} (${language.native})` });
     setAppProcessing(true, 'Finding compatible AI models...');
@@ -627,7 +682,20 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   };
 
   const handleFileSelect = (file: File) => {
+    // Re-picking the same file as the restored draft keeps the detection
+    // result from before the reload; a different file cancels any resumed
+    // detection poll chain (its result would belong to the old file)
+    const matchingDraft = resumedDraft && resumedDraft.fileName.toLowerCase() === file.name.toLowerCase()
+      ? resumedDraft
+      : null;
+    if (!matchingDraft) detectionPollTokenRef.current++;
+
     setSelectedFile(file);
+    // A fresh file selection ends any resumed-job / resumed-draft view
+    setResumedJob(null);
+    setResumedDraft(null);
+    jobCompletedRef.current = false;
+    setFileInfo(null);
     const processingType = getProcessingType(file.name);
     setFileType(processingType === 'unknown' ? null : processingType);
     setStatusMessage(null);
@@ -638,6 +706,12 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     setCompatibleModels({ translation: [], transcription: [] });
     setIsDetectingLanguage(false);
     clearLanguageDetectionTimeout();
+
+    // Restore the detection result that belonged to this same file
+    if (matchingDraft?.detectedLanguage) {
+      setDetectedLanguage(matchingDraft.detectedLanguage as DetectedLanguage);
+      setShowLanguageDetectionResult(true);
+    }
 
     if (isDetectingLanguage) {
       setAppProcessing(false);
@@ -761,8 +835,8 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
       } else if (result.correlation_id) {
         // Persist the job so tracking survives reloads, crashes, and session
         // expiry — cleared once the result is delivered (or the job fails).
-        // The original File goes to IndexedDB so the page state (file info
-        // chips, selections) can be fully restored on resume.
+        // Only lightweight display metadata is kept: the server already has
+        // the media at this point and polling never re-uploads anything.
         storageService.savePendingJob({
           correlationId: result.correlation_id,
           type: fileType,
@@ -777,10 +851,18 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
             ? transcriptionOptions.format
             : translationOptions.format,
           submittedAt: Date.now(),
+          fileSize: selectedFile.size,
+          duration: fileInfo?.duration,
+          subtitleCounts: fileInfo?.subtitleInfo
+            ? {
+              characterCount: fileInfo.subtitleInfo.characterCount,
+              wordCount: fileInfo.subtitleInfo.wordCount,
+              lineCount: fileInfo.subtitleInfo.lineCount,
+            }
+            : undefined,
         });
-        void pendingFileStore.savePendingFile(selectedFile).catch(() => {
-          // Quota/refusal is non-fatal — resume degrades to metadata-only
-        });
+        // The pending job takes over from the pre-submission draft
+        storageService.clearSingleFileDraft();
         setResumedJob(null);
         setStatusMessage({ type: 'info', message: 'Task created, waiting for completion...' });
         isPollingMode = true;
@@ -804,9 +886,13 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   };
 
   const handleCompletedResult = async (result: any) => {
-    // Result delivered — stop tracking the job
+    // Result delivered — stop tracking the job (resumedJob is kept so the
+    // file card stays visible until the user selects a new file)
     clearPendingJobTracking();
-    setResumedJob(null);
+    // Result was delivered for this file — don't re-create a "re-pick to
+    // continue" draft for it afterwards
+    jobCompletedRef.current = true;
+    storageService.clearSingleFileDraft();
 
     let message = `${fileType === 'transcription' ? 'Transcription' : 'Translation'} completed successfully!`;
     if (typeof result.data.total_price === 'number' && result.data.total_price > 0) {
@@ -857,7 +943,6 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
 
     const failJob = (message: string) => {
       clearPendingJobTracking();
-      setResumedJob(null);
       stopTracking();
       setStatusMessage({ type: 'error', message });
     };
@@ -972,33 +1057,32 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     });
     logger.info('MainScreen', `Resuming pending job ${job.correlationId} (${job.type}, submitted ${minutesAgo} min ago)`);
 
-    // Restore as much of the pre-reload page state as possible: the original
-    // File from IndexedDB (if it was stored) plus the persisted selections.
-    // Falls back to metadata-only when the File is unavailable.
-    try {
-      const storedFile = await pendingFileStore.getPendingFile();
-      if (storedFile && storedFile.name.toLowerCase() === job.fileName.toLowerCase()) {
-        setSelectedFile(storedFile);
-        if (job.type === 'transcription') {
-          setTranscriptionOptions(prev => ({
-            ...prev,
-            language: job.language || prev.language,
-            model: job.model || prev.model,
-            format: job.format || prev.format,
-          }));
-        } else {
-          setTranslationOptions(prev => ({
-            ...prev,
-            destinationLanguage: job.language || prev.destinationLanguage,
-            model: job.model || prev.model,
-            format: job.format || prev.format,
-          }));
-        }
-        // Re-populate the file info chips (duration, characters, …)
-        analyzeSelectedFile(storedFile);
-      }
-    } catch (error) {
-      logger.warn('MainScreen', 'Could not restore file state on resume', error);
+    // Restore the persisted selections (model / language / format)
+    if (job.type === 'transcription') {
+      setTranscriptionOptions(prev => ({
+        ...prev,
+        language: job.language || prev.language,
+        model: job.model || prev.model,
+        format: job.format || prev.format,
+      }));
+    } else {
+      setTranslationOptions(prev => ({
+        ...prev,
+        destinationLanguage: job.language || prev.destinationLanguage,
+        model: job.model || prev.model,
+        format: job.format || prev.format,
+      }));
+    }
+
+    // Restore as much of the pre-reload page state as possible from the
+    // persisted metadata (no media is stored — the server already has it).
+    if (job.duration !== undefined || job.subtitleCounts) {
+      setFileInfo({
+        ...(job.duration !== undefined ? { duration: job.duration } : {}),
+        ...(job.subtitleCounts
+          ? { subtitleInfo: { text: '', ...job.subtitleCounts } as ParsedSubtitle }
+          : {}),
+      });
     }
 
     pollForCompletion(job.correlationId, job.type, job.submittedAt);
@@ -1020,6 +1104,160 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     resumePendingJob(job);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAuthenticated, sessionExpired]);
+
+  // ── Persist the pre-submission draft ──
+  // Mirrors the staged file's metadata + selections + detection state so a
+  // reload during file preparation restores the page. The media itself is
+  // never stored: after a reload the user re-picks the file (a same-name
+  // re-pick merges with the restored state).
+  useEffect(() => {
+    if (isProcessing || jobCompletedRef.current) return;
+    if (selectedFile && fileType) {
+      storageService.saveSingleFileDraft({
+        fileName: selectedFile.name,
+        fileSize: selectedFile.size,
+        type: fileType,
+        transcriptionOptions: fileType === 'transcription'
+          ? {
+            language: transcriptionOptions.language,
+            model: transcriptionOptions.model,
+            format: transcriptionOptions.format,
+          }
+          : undefined,
+        translationOptions: fileType === 'translation'
+          ? { ...translationOptions }
+          : undefined,
+        duration: fileInfo?.duration,
+        subtitleCounts: fileInfo?.subtitleInfo
+          ? {
+            characterCount: fileInfo.subtitleInfo.characterCount,
+            wordCount: fileInfo.subtitleInfo.wordCount,
+            lineCount: fileInfo.subtitleInfo.lineCount,
+          }
+          : undefined,
+        detectedLanguage: detectedLanguage ?? undefined,
+        detectionCorrelationId: languageDetectionCorrelationId ?? undefined,
+        detectionStartedAt: detectionStartedAtRef.current ?? undefined,
+        updatedAt: Date.now(),
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFile, fileType, fileInfo, transcriptionOptions, translationOptions, detectedLanguage, languageDetectionCorrelationId, isProcessing]);
+
+  // ── Restore the pre-submission draft on mount ──
+  // Covers reloads that happened BEFORE anything was submitted (file staged,
+  // options chosen, language detection running). The pending-job resume above
+  // handles everything after submission; this handles everything before it.
+  const draftRestoredRef = useRef(false);
+  useEffect(() => {
+    if (draftRestoredRef.current) return;
+    draftRestoredRef.current = true;
+
+    // A single-file pending job takes priority — its resume restores state
+    const pendingJob = storageService.getPendingJob();
+    if (pendingJob && pendingJob.source !== 'batch') return;
+
+    const draft = storageService.getSingleFileDraft();
+    if (!draft) return;
+
+    setResumedDraft(draft);
+    setFileType(draft.type);
+    if (draft.type === 'transcription' && draft.transcriptionOptions) {
+      setTranscriptionOptions(prev => ({
+        ...prev,
+        language: draft.transcriptionOptions!.language || prev.language,
+        model: draft.transcriptionOptions!.model || prev.model,
+        format: draft.transcriptionOptions!.format || prev.format,
+      }));
+    } else if (draft.type === 'translation' && draft.translationOptions) {
+      setTranslationOptions(prev => ({
+        ...prev,
+        sourceLanguage: draft.translationOptions!.sourceLanguage || prev.sourceLanguage,
+        destinationLanguage: draft.translationOptions!.destinationLanguage || prev.destinationLanguage,
+        model: draft.translationOptions!.model || prev.model,
+        format: draft.translationOptions!.format || prev.format,
+      }));
+    }
+    if (draft.duration !== undefined || draft.subtitleCounts) {
+      setFileInfo({
+        ...(draft.duration !== undefined ? { duration: draft.duration } : {}),
+        ...(draft.subtitleCounts
+          ? { subtitleInfo: { text: '', ...draft.subtitleCounts } as ParsedSubtitle }
+          : {}),
+      });
+    }
+    if (draft.detectedLanguage) {
+      setDetectedLanguage(draft.detectedLanguage as DetectedLanguage);
+      setShowLanguageDetectionResult(true);
+    }
+    // The dismissible banner above the file card explains the state; the
+    // detection-resume effect below adds its own live status message
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ── Resume an audio language-detection job interrupted by a reload ──
+  // Text detection returns instantly and never needs resuming. Audio
+  // detection is a server job: the server kept processing, only the polling
+  // was lost — so it can be picked back up without re-uploading the audio.
+  const detectionResumeAttemptedRef = useRef(false);
+  useEffect(() => {
+    if (!isAuthenticated || sessionExpired) return;
+    if (detectionResumeAttemptedRef.current || !resumedDraft) return;
+    detectionResumeAttemptedRef.current = true;
+
+    if (!resumedDraft.detectionCorrelationId) return;
+    const startedAt = resumedDraft.detectionStartedAt ?? Date.now();
+    if (Date.now() - startedAt >= 60000) {
+      // Beyond the ~60s detection budget — resuming is not possible; be
+      // explicit about it instead of leaving the user wondering
+      setStatusMessage({
+        type: 'info',
+        message: `Language detection for "${resumedDraft.fileName}" was interrupted by the reload and can no longer be resumed — after re-picking the file, click "Detect Language" again.`,
+      });
+      return;
+    }
+    setIsResumingDetection(true);
+    setStatusMessage({
+      type: 'info',
+      message: `Resuming language detection for "${resumedDraft.fileName}" (interrupted by the reload)...`,
+    });
+    pollLanguageDetection(resumedDraft.detectionCorrelationId, startedAt);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAuthenticated, sessionExpired, resumedDraft]);
+
+  // ── Full reset of the pre-submission state ──
+  // "Start over" for the restored-draft banner: cancels everything (resumed
+  // detection polls, the persisted draft, restored selections) and returns
+  // the screen to its pristine welcome state with default options.
+  const resetToFreshState = () => {
+    // Cancel any running or resumed detection poll chain
+    detectionPollTokenRef.current++;
+    detectionStartedAtRef.current = null;
+    clearLanguageDetectionTimeout();
+    setIsDetectingLanguage(false);
+    setIsResumingDetection(false);
+    setAppProcessing(false);
+
+    storageService.clearSingleFileDraft();
+    jobCompletedRef.current = false;
+    setResumedDraft(null);
+    setResumedJob(null);
+    setSelectedFile(null);
+    setFileType(null);
+    setFileInfo(null);
+    setDetectedLanguage(null);
+    setShowLanguageDetectionResult(false);
+    setCompatibleModels({ translation: [], transcription: [] });
+    setStatusMessage(null);
+    setQualitySummary(null);
+
+    // Options back to base defaults, then re-apply the default model/language
+    // selection — the context-load init effects don't re-run on their own
+    setTranscriptionOptions({ language: '', model: '', format: fileFormatsConfig.subtitle[0] || 'srt' });
+    setTranslationOptions({ sourceLanguage: 'auto', destinationLanguage: '', model: '', format: fileFormatsConfig.subtitle[0] || 'srt' });
+    applyDefaultTranscriptionOptions();
+    applyDefaultTranslationOptions();
+  };
 
   // ── Generate the output filename for the processed result ──
   const generateResultFilename = (): string => {
@@ -1085,7 +1323,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
 
       <div className="content-stack">
       {/* Welcome message when no file is selected */}
-      {!selectedFile && (
+      {!selectedFile && !resumedJob && !resumedDraft && (
         <div style={{
           textAlign: 'center',
           padding: '60px 20px',
@@ -1112,14 +1350,42 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
         </div>
       )}
 
-      {selectedFile && (
+      {/* Restored pre-submission draft — never leave the user on a blank page
+          after a reload: explain what survived, how to continue, and offer a
+          clean "start over" for users who don't want to continue */}
+      {resumedDraft && (
+        <div
+          className="status-message info"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '15px', flexWrap: 'wrap' }}
+        >
+          <span>
+            The page was reloaded while <strong>"{resumedDraft.fileName}"</strong> was being prepared — your
+            settings and analysis below were restored. The file itself cannot be kept across a reload:{' '}
+            re-pick <strong>"{resumedDraft.fileName}"</strong> to continue where you left off.
+          </span>
+          <button
+            onClick={resetToFreshState}
+            className="btn-secondary"
+            style={{ padding: '6px 14px', fontSize: '13px', whiteSpace: 'nowrap' }}
+            title="Clear the restored state and start fresh"
+          >
+            <i className="fas fa-redo" style={{ marginRight: '6px' }}></i>
+            Start over
+          </button>
+        </div>
+      )}
+
+      {(selectedFile || resumedJob || resumedDraft) && (
         <div className="info-row">
-        {selectedFile && fileType && (
+        {(selectedFile || resumedJob || resumedDraft) && fileType && (
         <div className="file-info">
           <div className="file-info-header">
             <h3>Selected File:</h3>
             <span className="file-info-name">
-              {selectedFile.name} ({formatFileSize(selectedFile.size)})
+              {selectedFile?.name || resumedJob?.fileName || resumedDraft?.fileName}
+              {(selectedFile?.size ?? resumedJob?.fileSize ?? resumedDraft?.fileSize) !== undefined
+                ? ` (${formatFileSize((selectedFile?.size ?? resumedJob?.fileSize ?? resumedDraft?.fileSize)!)})`
+                : ''}
             </span>
           </div>
 
@@ -1238,19 +1504,24 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
       )}
 
       {/* Language Detection */}
-      {selectedFile && (
+      {(selectedFile || resumedDraft) && (
         <div style={{ padding: '15px', border: '1px solid var(--border-color)', borderRadius: '6px', backgroundColor: 'var(--bg-tertiary)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '15px', flexWrap: 'wrap' }}>
             <h4 style={{ margin: 0, color: 'var(--text-primary)' }}>Language Detection</h4>
             <button
               onClick={detectLanguageForFile}
-              disabled={isDetectingLanguage || isProcessing}
+              disabled={isDetectingLanguage || isResumingDetection || isProcessing || !selectedFile}
               className="btn-primary"
               style={{ padding: '8px 16px', fontSize: '14px' }}
+              title={selectedFile ? undefined : 'Re-pick the file to run detection'}
             >
-              {isDetectingLanguage ? 'Detecting...' : 'Detect Language'}
+              {(isDetectingLanguage || isResumingDetection) ? 'Detecting...' : 'Detect Language'}
             </button>
-            <span style={{ color: 'var(--text-muted)', fontSize: '13px' }}>Optional — auto-fills the source language</span>
+            <span style={{ color: 'var(--text-muted)', fontSize: '13px' }}>
+              {isResumingDetection
+                ? 'Resuming detection from before the reload...'
+                : 'Optional — auto-fills the source language'}
+            </span>
           </div>
 
           {showLanguageDetectionResult && detectedLanguage && (
@@ -1263,7 +1534,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
                 <span className="chip"><strong>ISO Code:</strong> {detectedLanguage.ISO_639_1}</span>
               </div>
 
-              {isSubtitleFile(selectedFile.name) && (
+              {isSubtitleFile(selectedFile?.name || resumedDraft?.fileName || '') && (
                 <div style={{ marginTop: '12px' }}>
                   <h6 style={{ margin: '0 0 6px 0' }}>Compatible Translation Models ({compatibleModels.translation.length})</h6>
                   {compatibleModels.translation.length > 0 ? (
@@ -1276,7 +1547,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
                 </div>
               )}
 
-              {isAudioVideoFile(selectedFile.name) && (
+              {isAudioVideoFile(selectedFile?.name || resumedDraft?.fileName || '') && (
                 <div style={{ marginTop: '12px' }}>
                   <h6 style={{ margin: '0 0 6px 0' }}>Compatible Transcription Models ({compatibleModels.transcription.length})</h6>
                   {compatibleModels.transcription.length > 0 ? (

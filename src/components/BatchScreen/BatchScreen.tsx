@@ -28,13 +28,19 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
   // auto-selection and demotion stop touching that selection
   const userSelectedModelsRef = useRef({ transcription: false, translation: false });
 
-  const [batchSettings, setBatchSettings] = useState<BatchSettings>({
-    transcriptionModel: '',
-    translationModel: '',
-    targetLanguage: '',
-    outputFormat: fileFormatsConfig.subtitle[0] || 'srt',
-    workflowMode: 'transcribe-only',
-    abortOnError: true,
+  const [batchSettings, setBatchSettings] = useState<BatchSettings>(() => {
+    const defaults: BatchSettings = {
+      transcriptionModel: '',
+      translationModel: '',
+      targetLanguage: '',
+      outputFormat: fileFormatsConfig.subtitle[0] || 'srt',
+      workflowMode: 'transcribe-only',
+      abortOnError: true,
+    };
+    // Restore the previous session's selections (empty values still let the
+    // model auto-selection effects run below)
+    const persisted = storageService.getBatchSettings();
+    return persisted ? { ...defaults, ...persisted } : defaults;
   });
 
   const [availableTranslationLanguages, setAvailableTranslationLanguages] = useState<LanguageInfo[]>([]);
@@ -122,16 +128,27 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
 
   useEffect(() => {
     if (!languagesLoaded && api.transcriptionInfo && api.transcriptionInfo.apis.length > 0) {
+      // Keep the restored (persisted) model when the server still offers it
+      if (batchSettings.transcriptionModel && api.transcriptionInfo.apis.includes(batchSettings.transcriptionModel)) {
+        return;
+      }
       const preferredEngine = api.config?.preferredTranscriptionEngine;
       const defaultModel = preferredEngine && api.transcriptionInfo.apis.includes(preferredEngine)
         ? preferredEngine
         : api.transcriptionInfo.apis[0];
       setBatchSettings(prev => ({ ...prev, transcriptionModel: defaultModel }));
     }
-  }, [api.transcriptionInfo, api.config?.preferredTranscriptionEngine, languagesLoaded]);
+  }, [api.transcriptionInfo, api.config?.preferredTranscriptionEngine, languagesLoaded, batchSettings.transcriptionModel]);
 
   useEffect(() => {
     if (!languagesLoaded && api.translationInfo && api.translationInfo.apis.length > 0) {
+      // Keep the restored (persisted) model when the server still offers it —
+      // still load its languages so the dropdown populates and the restored
+      // target language is validated against it
+      if (batchSettings.translationModel && api.translationInfo.apis.includes(batchSettings.translationModel)) {
+        loadLanguagesForTranslationModel(batchSettings.translationModel);
+        return;
+      }
       const preferredModel = api.config?.preferredTranslationModel;
       const defaultModel = preferredModel && api.translationInfo.apis.includes(preferredModel)
         ? preferredModel
@@ -142,13 +159,112 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
       setBatchSettings(prev => ({ ...prev, translationModel: defaultModel }));
       loadLanguagesForTranslationModel(defaultModel, api.translationInfo, preferredLanguageId);
     }
-  }, [api.translationInfo, api.config?.preferredTranslationModel, api.config?.preferredTranslationLanguage, languagesLoaded]);
+  }, [api.translationInfo, api.config?.preferredTranslationModel, api.config?.preferredTranslationLanguage, languagesLoaded, batchSettings.translationModel]);
 
   useEffect(() => {
     if (uiState.shouldDisableChaining && enableChaining) {
       setBatchSettings(prev => ({ ...prev, workflowMode: 'transcribe-only' }));
     }
   }, [uiState.shouldDisableChaining, enableChaining]);
+
+  // Persist settings on every change so a reload restores the user's selections
+  useEffect(() => {
+    storageService.saveBatchSettings(batchSettings);
+  }, [batchSettings]);
+
+  // ── Queue snapshot: restore on mount, persist on every change ──
+  // Metadata only — media and result content are never stored. Completed rows
+  // keep their server result URL (re-downloadable); never-submitted rows come
+  // back as "skipped" reminders to re-add the file.
+  const snapshotRestoredRef = useRef(false);
+  useEffect(() => {
+    if (snapshotRestoredRef.current) return;
+    snapshotRestoredRef.current = true;
+
+    const snapshot = storageService.getBatchQueueSnapshot();
+    if (snapshot.length === 0) return;
+
+    // The in-flight pending job gets its own recovered entry via resume —
+    // skip its snapshot row to avoid a duplicate
+    const pendingJob = storageService.getPendingJob();
+    let inFlightName: string | null = null;
+    if (pendingJob?.source === 'batch') {
+      const stale = Date.now() - pendingJob.submittedAt >= (config.pollingTimeoutSeconds || 7200) * 1000;
+      if (!stale) inFlightName = pendingJob.fileName.toLowerCase();
+    }
+
+    const restoredRows: BatchFile[] = [];
+    for (const item of snapshot) {
+      const nameMatchesInFlight = inFlightName !== null && item.name.toLowerCase() === inFlightName;
+      // The resume flow owns this job's row (processing = normal tracking,
+      // error = an earlier session-expired attempt it will replace)
+      if (nameMatchesInFlight && (item.status === 'processing' || item.status === 'detecting' || item.status === 'error')) continue;
+
+      const base = {
+        id: item.id.startsWith('restored-') ? item.id : `restored-${item.id}`,
+        name: item.name,
+        type: item.type,
+        restored: true,
+        fileSize: item.fileSize,
+        duration: item.duration,
+        characterCount: item.characterCount,
+        creditsUsed: item.creditsUsed,
+        selectedSourceLanguage: item.selectedSourceLanguage,
+      };
+
+      if (item.status === 'completed') {
+        restoredRows.push({
+          ...base,
+          status: 'completed' as const,
+          outputFileName: item.outputFileName,
+          resultUrl: item.resultUrl,
+        });
+      } else if (item.status === 'error') {
+        restoredRows.push({
+          ...base,
+          status: 'error' as const,
+          error: item.error || 'Failed before the page reloaded',
+        });
+      } else {
+        // pending / detecting / processing rows were never (fully) submitted —
+        // the File object is gone, so remind the user to re-add the file
+        restoredRows.push({
+          ...base,
+          status: 'skipped' as const,
+          error: 'Interrupted by a page reload — re-add this file to process it (already-completed jobs are in Recent Media)',
+        });
+      }
+    }
+
+    if (restoredRows.length > 0) {
+      queueManager.setQueue(prev => [...prev, ...restoredRows]);
+      logger.info('BatchScreen', `Restored ${restoredRows.length} queue row(s) from the previous session`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist a metadata-only mirror of the queue on every change (cleared when
+  // the queue empties) so the batch survives reloads and crashes
+  useEffect(() => {
+    if (queueManager.queue.length === 0) {
+      storageService.clearBatchQueueSnapshot();
+      return;
+    }
+    storageService.saveBatchQueueSnapshot(queueManager.queue.map(f => ({
+      id: f.id,
+      name: f.name,
+      type: f.type,
+      status: f.status,
+      fileSize: f.file?.size,
+      duration: f.duration,
+      characterCount: f.characterCount,
+      creditsUsed: f.creditsUsed,
+      selectedSourceLanguage: f.selectedSourceLanguage,
+      error: f.error,
+      outputFileName: f.outputFileName,
+      resultUrl: f.resultUrl,
+    })));
+  }, [queueManager.queue]);
 
   const loadLanguagesForTranslationModel = async (modelId: string, translationData?: any, preferredLanguageId?: string) => {
     setIsLoadingLanguages(true);
@@ -277,7 +393,7 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
   }, [queueManager.queue, batchSettings.translationModel, enableChaining, api.config?.preferredTranslationModel, api.translationInfo, processor.isProcessing]);
 
   const completedFiles = useMemo(() =>
-    queueManager.queue.filter(f => f.status === 'completed' && f.outputContent),
+    queueManager.queue.filter(f => f.status === 'completed' && (f.outputContent || f.resultUrl)),
   [queueManager.queue]);
 
   const handlePreviewFile = useCallback((file: BatchFile) => {
@@ -307,15 +423,35 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
   }, []);
 
   const downloadSingleFile = useCallback(async (file: BatchFile) => {
-    if (file.outputContent && file.outputFileName) {
-      saveTextFile(file.outputContent, file.outputFileName);
+    if (!file.outputFileName) return;
+    let content = file.outputContent;
+    if (!content && file.resultUrl) {
+      // Restored completed row — fetch the result from the server URL
+      try {
+        const dl = await api.downloadFile(file.resultUrl);
+        if (dl.success && dl.content) {
+          content = dl.content;
+          // Cache on the queue row so previews and later downloads don't re-fetch
+          queueManager.setQueue(prev => prev.map(f => f.id === file.id ? { ...f, outputContent: content } : f));
+        } else {
+          setPendingJobNotice(`Could not download "${file.outputFileName}" — the result link may have expired.`);
+          return;
+        }
+      } catch (error) {
+        logger.error('BatchScreen', `Failed to download restored result for ${file.name}`, error);
+        setPendingJobNotice(`Could not download "${file.outputFileName}" — the result link may have expired.`);
+        return;
+      }
     }
-  }, []);
+    if (content) saveTextFile(content, file.outputFileName);
+  }, [api, queueManager.setQueue]);
 
   const downloadAllFiles = useCallback(async () => {
-    const completed = queueManager.queue.filter(f => f.status === 'completed' && f.outputContent && f.outputFileName);
+    const completed = queueManager.queue.filter(f =>
+      f.status === 'completed' && f.outputFileName && (f.outputContent || f.resultUrl),
+    );
     for (let i = 0; i < completed.length; i++) {
-      downloadSingleFile(completed[i]);
+      await downloadSingleFile(completed[i]);
       if (i < completed.length - 1) {
         await new Promise(resolve => setTimeout(resolve, 200));
       }

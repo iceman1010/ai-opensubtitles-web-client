@@ -33,6 +33,9 @@ const TOKEN_KEY = 'ai_opensubtitles_token';
 const TOKEN_EXPIRY_KEY = 'ai_opensubtitles_token_expiry';
 const REMEMBER_ME_KEY = 'ai_opensubtitles_remember_me';
 const PENDING_JOB_KEY = 'ai_opensubtitles_pending_job';
+const SINGLE_DRAFT_KEY = 'ai_opensubtitles_single_draft';
+const BATCH_SETTINGS_KEY = 'ai_opensubtitles_batch_settings';
+const BATCH_QUEUE_KEY = 'ai_opensubtitles_batch_queue';
 const TOKEN_VALIDITY_HOURS = 6;
 
 // A server-side job (transcription/translation) that was submitted but whose
@@ -54,6 +57,14 @@ export interface PendingJob {
   /** Which screen submitted the job — each screen resumes only its own.
    *  Absent = single-file screen (field added after first release). */
   source?: 'single' | 'batch';
+  // ── Display-only fields used to restore the page state on resume.
+  //  The media itself is NOT stored: by submission time the server already
+  //  has the audio and polling never re-uploads anything.
+  fileSize?: number;
+  /** Audio/video duration in seconds (transcription jobs) */
+  duration?: number;
+  /** Subtitle counts (translation jobs) */
+  subtitleCounts?: { characterCount: number; wordCount?: number; lineCount?: number };
 }
 
 function isValidPendingJob(value: any): value is PendingJob {
@@ -67,6 +78,101 @@ function isValidPendingJob(value: any): value is PendingJob {
     typeof value.format === 'string' &&
     typeof value.submittedAt === 'number' && !isNaN(value.submittedAt) &&
     (value.source === undefined || value.source === 'single' || value.source === 'batch')
+  );
+}
+
+// Batch screen settings, persisted so a reload restores the user's selections
+// (models, target language, output format, workflow mode).
+export interface PersistedBatchSettings {
+  transcriptionModel: string;
+  translationModel: string;
+  targetLanguage: string;
+  outputFormat: string;
+  workflowMode: 'transcribe-only' | 'transcribe-and-translate';
+  abortOnError: boolean;
+}
+
+function isValidBatchSettings(value: any): value is PersistedBatchSettings {
+  return (
+    value &&
+    typeof value.transcriptionModel === 'string' &&
+    typeof value.translationModel === 'string' &&
+    typeof value.targetLanguage === 'string' &&
+    typeof value.outputFormat === 'string' &&
+    (value.workflowMode === 'transcribe-only' || value.workflowMode === 'transcribe-and-translate') &&
+    typeof value.abortOnError === 'boolean'
+  );
+}
+
+// Metadata-only mirror of a batch queue entry, persisted on every queue change
+// so the queue can be restored after a reload. Media and result CONTENT are
+// never stored — completed rows keep only the server result URL, which makes
+// them re-downloadable; never-submitted rows come back as reminders to re-add
+// the file (the File object itself cannot survive a reload).
+export interface BatchQueueSnapshotItem {
+  id: string;
+  name: string;
+  type: 'transcription' | 'translation';
+  status: 'pending' | 'detecting' | 'processing' | 'completed' | 'error' | 'skipped';
+  fileSize?: number;
+  duration?: number;
+  characterCount?: number;
+  creditsUsed?: number;
+  selectedSourceLanguage?: string;
+  error?: string;
+  outputFileName?: string;
+  resultUrl?: string;
+}
+
+const BATCH_QUEUE_STATUSES = ['pending', 'detecting', 'processing', 'completed', 'error', 'skipped'];
+
+function isValidBatchQueueItem(value: any): value is BatchQueueSnapshotItem {
+  return (
+    value &&
+    typeof value.id === 'string' && value.id.length > 0 &&
+    typeof value.name === 'string' && value.name.length > 0 &&
+    (value.type === 'transcription' || value.type === 'translation') &&
+    BATCH_QUEUE_STATUSES.includes(value.status) &&
+    (value.resultUrl === undefined || typeof value.resultUrl === 'string')
+  );
+}
+
+// Pre-submission state of the Single File screen ("draft"): the file is
+// staged, options chosen, and language detection may be running — but nothing
+// has been submitted yet (no PendingJob exists). Persisted so a reload during
+// file preparation doesn't lose the setup. The media itself is NOT stored —
+// the draft restores everything except the File object, which the user must
+// re-pick (a same-name re-pick merges seamlessly).
+export interface SingleFileDraft {
+  fileName: string;
+  fileSize?: number;
+  type: 'transcription' | 'translation';
+  transcriptionOptions?: { language: string; model: string; format: string };
+  translationOptions?: { sourceLanguage: string; destinationLanguage: string; model: string; format: string };
+  duration?: number;
+  subtitleCounts?: { characterCount: number; wordCount?: number; lineCount?: number };
+  /** Completed language-detection result (text detection returns instantly;
+   *  audio detection after polling) */
+  detectedLanguage?: { name: string; native?: string; ISO_639_1: string };
+  /** In-flight AUDIO language detection — the server keeps processing after a
+   *  reload, so polling can be resumed instead of re-uploading the audio.
+   *  Text detection is synchronous and never needs resuming. */
+  detectionCorrelationId?: string;
+  /** Date.now() when audio language detection was initiated */
+  detectionStartedAt?: number;
+  updatedAt: number;
+}
+
+function isValidSingleFileDraft(value: any): value is SingleFileDraft {
+  return (
+    value &&
+    typeof value.fileName === 'string' && value.fileName.length > 0 &&
+    (value.type === 'transcription' || value.type === 'translation') &&
+    typeof value.updatedAt === 'number' && !isNaN(value.updatedAt) &&
+    (value.detectionCorrelationId === undefined || typeof value.detectionCorrelationId === 'string') &&
+    (value.detectedLanguage === undefined ||
+      (typeof value.detectedLanguage.name === 'string' &&
+        typeof value.detectedLanguage.ISO_639_1 === 'string'))
   );
 }
 
@@ -185,6 +291,111 @@ class StorageService {
   clearPendingJob(): void {
     try {
       localStorage.removeItem(PENDING_JOB_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  getBatchSettings(): PersistedBatchSettings | null {
+    try {
+      const raw = localStorage.getItem(BATCH_SETTINGS_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!isValidBatchSettings(parsed)) {
+        this.clearBatchSettings();
+        return null;
+      }
+      return parsed;
+    } catch {
+      this.clearBatchSettings();
+      return null;
+    }
+  }
+
+  saveBatchSettings(settings: PersistedBatchSettings): void {
+    try {
+      localStorage.setItem(BATCH_SETTINGS_KEY, JSON.stringify(settings));
+    } catch (error) {
+      console.error('Failed to save batch settings:', error);
+    }
+  }
+
+  clearBatchSettings(): void {
+    try {
+      localStorage.removeItem(BATCH_SETTINGS_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  getBatchQueueSnapshot(): BatchQueueSnapshotItem[] {
+    try {
+      const raw = localStorage.getItem(BATCH_QUEUE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        this.clearBatchQueueSnapshot();
+        return [];
+      }
+      const valid = parsed.filter(isValidBatchQueueItem);
+      if (valid.length !== parsed.length) {
+        // Some entries were invalid — persist the cleaned-up remainder
+        this.saveBatchQueueSnapshot(valid);
+      }
+      return valid;
+    } catch {
+      this.clearBatchQueueSnapshot();
+      return [];
+    }
+  }
+
+  saveBatchQueueSnapshot(items: BatchQueueSnapshotItem[]): void {
+    try {
+      if (items.length === 0) {
+        this.clearBatchQueueSnapshot();
+        return;
+      }
+      localStorage.setItem(BATCH_QUEUE_KEY, JSON.stringify(items));
+    } catch (error) {
+      console.error('Failed to save batch queue snapshot:', error);
+    }
+  }
+
+  clearBatchQueueSnapshot(): void {
+    try {
+      localStorage.removeItem(BATCH_QUEUE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  getSingleFileDraft(): SingleFileDraft | null {
+    try {
+      const raw = localStorage.getItem(SINGLE_DRAFT_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!isValidSingleFileDraft(parsed)) {
+        this.clearSingleFileDraft();
+        return null;
+      }
+      return parsed;
+    } catch {
+      this.clearSingleFileDraft();
+      return null;
+    }
+  }
+
+  saveSingleFileDraft(draft: SingleFileDraft): void {
+    try {
+      localStorage.setItem(SINGLE_DRAFT_KEY, JSON.stringify(draft));
+    } catch (error) {
+      console.error('Failed to save single-file draft:', error);
+    }
+  }
+
+  clearSingleFileDraft(): void {
+    try {
+      localStorage.removeItem(SINGLE_DRAFT_KEY);
     } catch {
       // ignore
     }

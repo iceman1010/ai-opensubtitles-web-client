@@ -9,15 +9,23 @@ export interface BatchFile {
   name: string;
   type: 'transcription' | 'translation';
   status: 'pending' | 'detecting' | 'processing' | 'completed' | 'error' | 'skipped';
+  /** True for rows restored from a previous session's queue snapshot —
+   *  excluded from batch processing (never re-submitted automatically) */
+  restored?: boolean;
   detectedLanguage?: DetectedLanguage;
   selectedSourceLanguage?: string;
   progress?: number;
   error?: string;
   outputContent?: string;
   outputFileName?: string;
+  /** Server result URL — lets completed rows be re-downloaded after a reload
+   *  even when outputContent is gone */
+  resultUrl?: string;
   creditsUsed?: number;
   duration?: number;
   characterCount?: number;
+  /** Display-only size for rows without a File object (restored rows) */
+  fileSize?: number;
   quality?: QualityReport;
   readability?: ReadabilityReport;
   qualityRefund?: number;

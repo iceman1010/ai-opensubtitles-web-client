@@ -27,6 +27,9 @@ type GenerateOutputFileNameFn = (
 
 interface ProcessResult {
   content?: string;
+  /** Server result URL — persisted so completed outputs stay re-downloadable
+   *  across reloads (outputContent itself is not persisted) */
+  url?: string;
   quality?: QualityReport;
   readability?: ReadabilityReport;
   qualityRefund?: number;
@@ -290,7 +293,8 @@ export const useBatchProcessor = ({
 
     if (initResult.correlation_id) {
       // Persist so tracking survives reloads, crashes, and session expiry —
-      // cleared once the result is delivered (or the job fails)
+      // cleared once the result is delivered (or the job fails). Only display
+      // metadata is kept; the media is already on the server.
       storageService.savePendingJob({
         correlationId: initResult.correlation_id,
         type: 'transcription',
@@ -300,6 +304,8 @@ export const useBatchProcessor = ({
         model: settings.transcriptionModel,
         format: settings.outputFormat,
         submittedAt: Date.now(),
+        fileSize: file.file.size,
+        duration: file.duration,
       });
     }
 
@@ -353,6 +359,8 @@ export const useBatchProcessor = ({
           model: settings.translationModel,
           format: settings.outputFormat,
           submittedAt: Date.now(),
+          fileSize: file.file.size,
+          duration: file.duration,
         });
       }
 
@@ -374,10 +382,10 @@ export const useBatchProcessor = ({
         if (dl.success && dl.content) outputContent = dl.content;
       }
 
-      return { content: outputContent, ...extractQuality(translationResult.data) };
+      return { content: outputContent, url: translationResult.data?.url, ...extractQuality(translationResult.data) };
     }
 
-    return { content: outputContent, ...extractQuality(transcriptionResult.data) };
+    return { content: outputContent, url: transcriptionResult.data?.url, ...extractQuality(transcriptionResult.data) };
   };
 
   const processTranslationFile = async (
@@ -430,6 +438,10 @@ export const useBatchProcessor = ({
         model: settings.translationModel,
         format: settings.outputFormat,
         submittedAt: Date.now(),
+        fileSize: file.file.size,
+        subtitleCounts: file.characterCount !== undefined
+          ? { characterCount: file.characterCount }
+          : undefined,
       });
     }
 
@@ -454,7 +466,7 @@ export const useBatchProcessor = ({
       if (dl.success && dl.content) outputContent = dl.content;
     }
 
-    return { content: outputContent, ...extractQuality(translationResult.data) };
+    return { content: outputContent, url: translationResult.data?.url, ...extractQuality(translationResult.data) };
   };
 
   const updateBatchSettingsRef = useCallback((settings: BatchSettings) => {
@@ -483,7 +495,12 @@ export const useBatchProcessor = ({
   ) => {
     if (files.length === 0) return;
 
-    const validation = validateLanguageSelectionFn(files);
+    // Rows restored from a previous session's snapshot are display-only —
+    // never re-submit them (each submission is charged again)
+    const filesToProcess = files.filter(f => !f.restored);
+    if (filesToProcess.length === 0) return;
+
+    const validation = validateLanguageSelectionFn(filesToProcess);
     if (!validation.isValid) {
       setShowLanguageValidationModal(true);
       return;
@@ -495,10 +512,10 @@ export const useBatchProcessor = ({
     processingRef.current = true;
     shouldStopRef.current = false;
     resetCreditTracking();
-    setBatchStats({ startTime: new Date(), endTime: null, totalFilesProcessed: files.length, successfulFiles: 0 });
-    setAppProcessing(true, `Starting batch processing of ${files.length} files...`);
+    setBatchStats({ startTime: new Date(), endTime: null, totalFilesProcessed: filesToProcess.length, successfulFiles: 0 });
+    setAppProcessing(true, `Starting batch processing of ${filesToProcess.length} files...`);
 
-    const originalQueue = [...files];
+    const originalQueue = [...filesToProcess];
     const totalFiles = originalQueue.length;
     let successCount = 0;
 
@@ -543,6 +560,7 @@ export const useBatchProcessor = ({
               f.id === file.id ? {
                 ...f, status: 'completed' as const, progress: 100,
                 outputContent: result.content, outputFileName,
+                resultUrl: result.url,
                 quality: result.quality, readability: result.readability, qualityRefund: result.qualityRefund,
               } : f,
             ));
@@ -616,6 +634,11 @@ export const useBatchProcessor = ({
         type: job.type,
         status: 'processing' as const,
         progress: 10,
+        restored: true,
+        fileSize: job.fileSize,
+        duration: job.duration,
+        characterCount: job.subtitleCounts?.characterCount,
+        selectedSourceLanguage: job.type === 'transcription' ? job.language : undefined,
       },
     ]);
 
@@ -650,6 +673,7 @@ export const useBatchProcessor = ({
         progress: 100,
         outputContent,
         outputFileName,
+        resultUrl: result.data?.url,
         ...extractQuality(result.data),
       } : f));
 

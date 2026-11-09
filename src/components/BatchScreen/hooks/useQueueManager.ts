@@ -85,7 +85,11 @@ export const useQueueManager = ({
         status: 'pending',
       };
 
-      const updatedQueue = [...prev, newFile];
+      // Re-adding a real file replaces its restored reminder row (same name)
+      const updatedQueue = [
+        ...prev.filter(f => !(f.restored && f.name.toLowerCase() === file.name.toLowerCase())),
+        newFile,
+      ];
 
       if (isSubtitleFile(file.name)) {
         if (detectionTimeoutRef.current) clearTimeout(detectionTimeoutRef.current);
