@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { SubtitleSearchParams, SubtitleLanguage, FeatureSearchParams } from '../services/api';
+import { storageService } from '../services/storageService';
 import { useAPI } from '../contexts/APIContext';
 
 type SearchTab = 'subtitles' | 'features';
@@ -44,14 +45,19 @@ function SearchForm({ activeTab, onSearch, isLoading, initialValues }: SearchFor
   const [languagesLoading, setLanguagesLoading] = useState(true);
   const [languagesError, setLanguagesError] = useState<string | null>(null);
 
-  const [formState, setFormState] = useState<SearchFormState>({
-    query: initialValues?.query || '',
-    languages: initialValues?.languages || config?.lastUsedLanguage || 'en',
-    imdb_id: initialValues?.imdb_id || '',
-    parent_imdb_id: initialValues?.parent_imdb_id || '',
-    year: initialValues?.year || '',
-    type: initialValues?.type || '',
-    showAdvanced: initialValues?.showAdvanced || false,
+  const [formState, setFormState] = useState<SearchFormState>(() => {
+    // Priority: values passed in by the caller (e.g. "Find subtitles" from a
+    // movie card) → draft restored from the session → defaults
+    const draft = storageService.getSearchSession()?.form;
+    return {
+      query: initialValues?.query ?? draft?.query ?? '',
+      languages: initialValues?.languages ?? draft?.languages ?? config?.lastUsedLanguage ?? 'en',
+      imdb_id: initialValues?.imdb_id ?? draft?.imdb_id ?? '',
+      parent_imdb_id: initialValues?.parent_imdb_id ?? draft?.parent_imdb_id ?? '',
+      year: initialValues?.year ?? draft?.year ?? '',
+      type: initialValues?.type ?? draft?.type ?? '',
+      showAdvanced: initialValues?.showAdvanced ?? draft?.showAdvanced ?? false,
+    };
   });
 
   useEffect(() => {
@@ -79,16 +85,21 @@ function SearchForm({ activeTab, onSearch, isLoading, initialValues }: SearchFor
   // Update form state when initialValues change
   useEffect(() => {
     if (initialValues) {
-      setFormState(prev => ({
-        ...prev,
-        query: initialValues.query !== undefined ? initialValues.query : prev.query,
-        imdb_id: initialValues.imdb_id !== undefined ? initialValues.imdb_id : prev.imdb_id,
-        parent_imdb_id: initialValues.parent_imdb_id !== undefined ? initialValues.parent_imdb_id : prev.parent_imdb_id,
-        year: initialValues.year !== undefined ? initialValues.year : prev.year,
-        type: initialValues.type !== undefined ? initialValues.type : prev.type,
-        languages: initialValues.languages !== undefined ? initialValues.languages : prev.languages,
-        showAdvanced: initialValues.showAdvanced !== undefined ? initialValues.showAdvanced : prev.showAdvanced,
-      }));
+      setFormState(prev => {
+        const next = {
+          ...prev,
+          query: initialValues.query !== undefined ? initialValues.query : prev.query,
+          imdb_id: initialValues.imdb_id !== undefined ? initialValues.imdb_id : prev.imdb_id,
+          parent_imdb_id: initialValues.parent_imdb_id !== undefined ? initialValues.parent_imdb_id : prev.parent_imdb_id,
+          year: initialValues.year !== undefined ? initialValues.year : prev.year,
+          type: initialValues.type !== undefined ? initialValues.type : prev.type,
+          languages: initialValues.languages !== undefined ? initialValues.languages : prev.languages,
+          showAdvanced: initialValues.showAdvanced !== undefined ? initialValues.showAdvanced : prev.showAdvanced,
+        };
+        // Keep the reload draft in sync with programmatic pre-fill
+        storageService.saveSearchSession({ form: next });
+        return next;
+      });
 
       // Auto-submit if requested
       if (initialValues.autoSubmit) {
@@ -103,10 +114,15 @@ function SearchForm({ activeTab, onSearch, isLoading, initialValues }: SearchFor
   }, [initialValues]);
 
   const handleInputChange = (field: keyof SearchFormState, value: string | boolean) => {
-    setFormState(prev => ({
-      ...prev,
-      [field]: value,
-    }));
+    setFormState(prev => {
+      const next = {
+        ...prev,
+        [field]: value,
+      };
+      // Persist the draft so a reload keeps every typed/selected value
+      storageService.saveSearchSession({ form: next });
+      return next;
+    });
 
     // Save language preference to config when changed
     if (field === 'languages' && typeof value === 'string') {
@@ -174,10 +190,14 @@ function SearchForm({ activeTab, onSearch, isLoading, initialValues }: SearchFor
   };
 
   const toggleAdvanced = () => {
-    setFormState(prev => ({
-      ...prev,
-      showAdvanced: !prev.showAdvanced,
-    }));
+    setFormState(prev => {
+      const next = {
+        ...prev,
+        showAdvanced: !prev.showAdvanced,
+      };
+      storageService.saveSearchSession({ form: next });
+      return next;
+    });
   };
 
   return (

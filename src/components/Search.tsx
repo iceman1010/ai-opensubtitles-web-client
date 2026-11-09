@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useAPI } from '../contexts/APIContext';
 import { SubtitleSearchParams, FeatureSearchParams, Feature, SubtitleLanguage } from '../services/api';
+import { storageService } from '../services/storageService';
 import SearchForm from './SearchForm';
 import SearchResults from './SearchResults';
 import FeatureResults from './FeatureResults';
@@ -18,11 +19,24 @@ interface SearchProps {
 
 type SearchTab = 'subtitles' | 'features' | 'file';
 
+/** Cached results older than this are discarded and the search re-runs.
+ *  Searches are free, so a stale cache is simply re-fetched. */
+const SEARCH_RESULTS_TTL_MS = 6 * 60 * 60 * 1000;
+
+function clampPage(page: number, totalPages: number): number {
+  const max = Math.max(0, totalPages - 1);
+  if (!Number.isFinite(page) || page < 0) return 0;
+  return Math.min(page, max);
+}
+
 function Search({ setAppProcessing }: SearchProps) {
   const { searchSubtitles, downloadSubtitle, searchForFeatures, getSubtitleSearchLanguages, isAuthenticating, config, updateConfig } = useAPI();
 
-  // Tab state
-  const [activeTab, setActiveTab] = useState<SearchTab>('features');
+  // Tab state — restored from the per-tab session so a reload stays on the
+  // same search screen instead of falling back to the default tab
+  const [activeTab, setActiveTab] = useState<SearchTab>(
+    () => storageService.getSearchSession()?.activeTab ?? 'features'
+  );
 
   // Language options for all search types
   const [languageOptions, setLanguageOptions] = useState<SubtitleLanguage[]>([]);
@@ -59,6 +73,14 @@ function Search({ setAppProcessing }: SearchProps) {
   const [batchDownloading, setBatchDownloading] = useState(false);
   const [batchProgress, setBatchProgress] = useState({ current: 0, total: 0 });
 
+  // Reload-restore state: an inline error with Retry (no silent blank results)
+  // and a one-line notice when the previous search was restored.
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
+  const [noticeCountdown, setNoticeCountdown] = useState(10);
+  const restoreAttemptedRef = useRef(false);
+  const restorePageRef = useRef<number | null>(null);
+
   const handlePreviewClose = useCallback(() => {
     setPreviewContent(null);
     setPreviewFileName('');
@@ -90,6 +112,16 @@ function Search({ setAppProcessing }: SearchProps) {
   const [allFeatureResults, setAllFeatureResults] = useState<Feature[]>([]);
 
   const handleSearch = async (params: SubtitleSearchParams, page: number = 0) => {
+    const submittedAt = Date.now();
+    setSearchError(null);
+    if (page === 0) {
+      // A new search supersedes any cached results from the previous one
+      storageService.clearSearchResultsCache();
+      storageService.saveSearchSession({
+        activeTab: 'subtitles',
+        lastSearch: { kind: 'subtitles', params, page: 0, submittedAt },
+      });
+    }
     try {
       setIsSearching(true);
       setHasSearched(true);
@@ -105,22 +137,41 @@ function Search({ setAppProcessing }: SearchProps) {
           setAllSearchResults(dataArray);
 
           const totalPagesFromApi = response.data.total_pages;
+          let total: number;
           if (totalPagesFromApi && totalPagesFromApi > 0 && dataArray.length <= RESULTS_PER_PAGE) {
             // API actually paginates — use its total_pages
-            setTotalPages(totalPagesFromApi);
+            total = totalPagesFromApi;
           } else {
             // API returned all results — calculate pages client-side
-            setTotalPages(Math.ceil(dataArray.length / RESULTS_PER_PAGE));
+            total = Math.ceil(dataArray.length / RESULTS_PER_PAGE);
           }
+          setTotalPages(total);
 
-          setSearchResults(dataArray.slice(0, RESULTS_PER_PAGE));
-          setCurrentPage(0);
+          // Restore the page the user was on before the reload (clamped)
+          const targetPage = clampPage(restorePageRef.current ?? page, total);
+          restorePageRef.current = null;
+
+          setSearchResults(dataArray.slice(targetPage * RESULTS_PER_PAGE, (targetPage + 1) * RESULTS_PER_PAGE));
+          setCurrentPage(targetPage);
           setLastSearchParams(params);
+
+          storageService.saveSearchResultsCache({
+            tab: 'subtitles',
+            results: dataArray,
+            totalPages: total,
+            page: targetPage,
+            cachedAt: Date.now(),
+          });
+          storageService.saveSearchSession({
+            lastSearch: { kind: 'subtitles', params, page: targetPage, submittedAt },
+          });
         } else {
           console.error('Search failed:', response.error);
+          setSearchError(response.error || 'Search failed. Please try again.');
           setAllSearchResults([]);
           setSearchResults([]);
           setTotalPages(0);
+          storageService.clearSearchResultsCache();
         }
       } else {
         // Client-side pagination: slice from cached results
@@ -130,9 +181,11 @@ function Search({ setAppProcessing }: SearchProps) {
       }
     } catch (error) {
       console.error('Search error:', error);
+      setSearchError('Search failed. Please check your connection and try again.');
       setAllSearchResults([]);
       setSearchResults([]);
       setTotalPages(0);
+      storageService.clearSearchResultsCache();
     } finally {
       setIsSearching(false);
       setAppProcessing(false);
@@ -145,12 +198,31 @@ function Search({ setAppProcessing }: SearchProps) {
       const start = page * RESULTS_PER_PAGE;
       setSearchResults(allSearchResults.slice(start, start + RESULTS_PER_PAGE));
       setCurrentPage(page);
+
+      const session = storageService.getSearchSession();
+      if (session?.lastSearch?.kind === 'subtitles') {
+        storageService.saveSearchSession({ lastSearch: { ...session.lastSearch, page } });
+      }
+      const cache = storageService.getSearchResultsCache();
+      if (cache && cache.tab === 'subtitles') {
+        storageService.saveSearchResultsCache({ ...cache, page });
+      }
+
       // Scroll to top of results
       document.querySelector('.main-content')?.scrollTo(0, 0);
     }
   };
 
   const handleFeatureSearch = async (params: FeatureSearchParams, page: number = 0) => {
+    const submittedAt = Date.now();
+    setSearchError(null);
+    if (page === 0) {
+      storageService.clearSearchResultsCache();
+      storageService.saveSearchSession({
+        activeTab: 'features',
+        lastSearch: { kind: 'features', params, page: 0, submittedAt },
+      });
+    }
     try {
       setIsFeatureSearching(true);
       setHasFeatureSearched(true);
@@ -165,20 +237,38 @@ function Search({ setAppProcessing }: SearchProps) {
           setAllFeatureResults(dataArray);
 
           const totalPagesFromApi = response.data.total_pages;
+          let total: number;
           if (totalPagesFromApi && totalPagesFromApi > 0 && dataArray.length <= RESULTS_PER_PAGE) {
-            setFeatureTotalPages(totalPagesFromApi);
+            total = totalPagesFromApi;
           } else {
-            setFeatureTotalPages(Math.ceil(dataArray.length / RESULTS_PER_PAGE));
+            total = Math.ceil(dataArray.length / RESULTS_PER_PAGE);
           }
+          setFeatureTotalPages(total);
 
-          setFeatureResults(dataArray.slice(0, RESULTS_PER_PAGE));
-          setFeatureCurrentPage(0);
+          const targetPage = clampPage(restorePageRef.current ?? page, total);
+          restorePageRef.current = null;
+
+          setFeatureResults(dataArray.slice(targetPage * RESULTS_PER_PAGE, (targetPage + 1) * RESULTS_PER_PAGE));
+          setFeatureCurrentPage(targetPage);
           setLastFeatureSearchParams(params);
+
+          storageService.saveSearchResultsCache({
+            tab: 'features',
+            results: dataArray,
+            totalPages: total,
+            page: targetPage,
+            cachedAt: Date.now(),
+          });
+          storageService.saveSearchSession({
+            lastSearch: { kind: 'features', params, page: targetPage, submittedAt },
+          });
         } else {
           console.error('Feature search failed:', response.error);
+          setSearchError(response.error || 'Search failed. Please try again.');
           setAllFeatureResults([]);
           setFeatureResults([]);
           setFeatureTotalPages(0);
+          storageService.clearSearchResultsCache();
         }
       } else {
         const start = page * RESULTS_PER_PAGE;
@@ -187,9 +277,11 @@ function Search({ setAppProcessing }: SearchProps) {
       }
     } catch (error) {
       console.error('Feature search error:', error);
+      setSearchError('Search failed. Please check your connection and try again.');
       setAllFeatureResults([]);
       setFeatureResults([]);
       setFeatureTotalPages(0);
+      storageService.clearSearchResultsCache();
     } finally {
       setIsFeatureSearching(false);
       setAppProcessing(false);
@@ -201,6 +293,16 @@ function Search({ setAppProcessing }: SearchProps) {
       const start = page * RESULTS_PER_PAGE;
       setFeatureResults(allFeatureResults.slice(start, start + RESULTS_PER_PAGE));
       setFeatureCurrentPage(page);
+
+      const session = storageService.getSearchSession();
+      if (session?.lastSearch?.kind === 'features') {
+        storageService.saveSearchSession({ lastSearch: { ...session.lastSearch, page } });
+      }
+      const cache = storageService.getSearchResultsCache();
+      if (cache && cache.tab === 'features') {
+        storageService.saveSearchResultsCache({ ...cache, page });
+      }
+
       document.querySelector('.main-content')?.scrollTo(0, 0);
     }
   };
@@ -224,6 +326,13 @@ function Search({ setAppProcessing }: SearchProps) {
   };
 
   const handleFileSearch = async (moviehash: string, language: string, fileName: string) => {
+    const submittedAt = Date.now();
+    setSearchError(null);
+    storageService.clearSearchResultsCache();
+    storageService.saveSearchSession({
+      activeTab: 'file',
+      lastSearch: { kind: 'file', moviehash, language, fileName, page: 0, submittedAt },
+    });
     try {
       setIsSearching(true);
       setHasSearched(true);
@@ -242,21 +351,41 @@ function Search({ setAppProcessing }: SearchProps) {
 
       if (response.success && response.data) {
         const dataArray = Array.isArray(response.data.data) ? response.data.data : [];
+        const total = Math.ceil(dataArray.length / RESULTS_PER_PAGE);
         setAllSearchResults(dataArray);
-        setSearchResults(dataArray.slice(0, RESULTS_PER_PAGE));
-        setCurrentPage(0);
-        setTotalPages(Math.ceil(dataArray.length / RESULTS_PER_PAGE));
+        setTotalPages(total);
+        setLastSearchParams(searchParams);
+
+        const targetPage = clampPage(restorePageRef.current ?? 0, total);
+        restorePageRef.current = null;
+        setSearchResults(dataArray.slice(targetPage * RESULTS_PER_PAGE, (targetPage + 1) * RESULTS_PER_PAGE));
+        setCurrentPage(targetPage);
+
+        storageService.saveSearchResultsCache({
+          tab: 'file',
+          results: dataArray,
+          totalPages: total,
+          page: targetPage,
+          cachedAt: Date.now(),
+        });
+        storageService.saveSearchSession({
+          lastSearch: { kind: 'file', moviehash, language, fileName, page: targetPage, submittedAt },
+        });
       } else {
         console.error('File search failed:', response.error);
+        setSearchError(response.error || 'Search failed. Please try again.');
         setAllSearchResults([]);
         setSearchResults([]);
         setTotalPages(0);
+        storageService.clearSearchResultsCache();
       }
     } catch (error) {
       console.error('File search error:', error);
+      setSearchError('Search failed. Please check your connection and try again.');
       setAllSearchResults([]);
       setSearchResults([]);
       setTotalPages(0);
+      storageService.clearSearchResultsCache();
     } finally {
       setIsSearching(false);
       setAppProcessing(false);
@@ -382,6 +511,7 @@ function Search({ setAppProcessing }: SearchProps) {
 
   const handleTabChange = useCallback((tab: SearchTab) => {
     setActiveTab(tab);
+    storageService.saveSearchSession({ activeTab: tab });
     maybeClearQueue();
   }, [maybeClearQueue]);
 
@@ -450,6 +580,99 @@ function Search({ setAppProcessing }: SearchProps) {
     setAppProcessing(true, `Batch download complete — ${completed} of ${total} files saved`);
     setTimeout(() => setAppProcessing(false), 4000);
   }, [downloadQueue, batchDownloading, downloadSubtitle, setAppProcessing]);
+
+
+  // ── Restore the previous search after a reload ──
+  // Form drafts are restored by the form components themselves. This restores
+  // the active tab, serves cached results when they are still fresh, and
+  // otherwise re-runs the last actually-submitted search.
+  useEffect(() => {
+    if (restoreAttemptedRef.current) return;
+    restoreAttemptedRef.current = true;
+
+    const session = storageService.getSearchSession();
+    if (!session) return;
+
+    setActiveTab(session.activeTab);
+
+    const last = session.lastSearch;
+    // Never auto-run a search that belongs to a different tab (the user may
+    // have searched, then switched tabs before reloading)
+    if (!last || last.kind !== session.activeTab) return;
+
+    const cache = storageService.getSearchResultsCache();
+    const cacheFresh = cache !== null
+      && cache.tab === last.kind
+      && Date.now() - cache.cachedAt <= SEARCH_RESULTS_TTL_MS;
+
+    if (cacheFresh) {
+      if (last.kind === 'features') {
+        const results = cache.results as Feature[];
+        setHasFeatureSearched(true);
+        setAllFeatureResults(results);
+        setFeatureTotalPages(cache.totalPages);
+        const page = clampPage(cache.page, cache.totalPages);
+        setFeatureResults(results.slice(page * RESULTS_PER_PAGE, (page + 1) * RESULTS_PER_PAGE));
+        setFeatureCurrentPage(page);
+        setLastFeatureSearchParams(last.params);
+      } else {
+        const results = cache.results as SubtitleSearchResult[];
+        setHasSearched(true);
+        setAllSearchResults(results);
+        setTotalPages(cache.totalPages);
+        const page = clampPage(cache.page, cache.totalPages);
+        setSearchResults(results.slice(page * RESULTS_PER_PAGE, (page + 1) * RESULTS_PER_PAGE));
+        setCurrentPage(page);
+        setLastSearchParams(
+          last.kind === 'subtitles'
+            ? last.params
+            : { moviehash: last.moviehash, ...(last.language ? { languages: last.language } : {}) }
+        );
+      }
+      setRestoredNotice('Your previous search was restored.');
+      return;
+    }
+
+    // Cache expired or missing — re-run the last submitted search
+    setRestoredNotice('Your previous search was restored.');
+    restorePageRef.current = last.page;
+    if (last.kind === 'subtitles') {
+      void handleSearch(last.params, 0);
+    } else if (last.kind === 'features') {
+      void handleFeatureSearch(last.params, 0);
+    } else {
+      void handleFileSearch(last.moviehash, last.language, last.fileName);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-dismiss the restore notice after 10 seconds, with a live countdown
+  // in the button so it never lingers and blocks the page.
+  useEffect(() => {
+    if (!restoredNotice) return;
+    setNoticeCountdown(10);
+    const dismissTimer = setTimeout(() => setRestoredNotice(null), 10000);
+    const tick = setInterval(() => setNoticeCountdown(prev => Math.max(0, prev - 1)), 1000);
+    return () => {
+      clearTimeout(dismissTimer);
+      clearInterval(tick);
+    };
+  }, [restoredNotice]);
+
+  // Retry the last submitted search after a failed restore/normal search
+  const handleRetrySearch = () => {
+    const last = storageService.getSearchSession()?.lastSearch;
+    if (!last) return;
+    setSearchError(null);
+    restorePageRef.current = last.page;
+    if (last.kind === 'subtitles') {
+      void handleSearch(last.params, 0);
+    } else if (last.kind === 'features') {
+      void handleFeatureSearch(last.params, 0);
+    } else {
+      void handleFileSearch(last.moviehash, last.language, last.fileName);
+    }
+  };
 
 
   return (
@@ -532,6 +755,42 @@ function Search({ setAppProcessing }: SearchProps) {
           <span style={{ color: 'var(--warning-text, #856404)', fontSize: '14px' }}>
             Authenticating, please wait...
           </span>
+        </div>
+      )}
+
+      {/* Restored search notice — explains why results are already present */}
+      {restoredNotice && (
+        <div
+          className="status-message info"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '15px', flexWrap: 'wrap' }}
+        >
+          <span><i className="fas fa-history" style={{ marginRight: '6px' }}></i>{restoredNotice}</span>
+          <button
+            onClick={() => setRestoredNotice(null)}
+            className="btn-secondary"
+            style={{ padding: '6px 14px', fontSize: '13px', whiteSpace: 'nowrap', minWidth: '110px' }}
+            title="This notice closes automatically"
+          >
+            Dismiss ({noticeCountdown}s)
+          </button>
+        </div>
+      )}
+
+      {/* Search error with an explicit retry — never a silent empty page */}
+      {searchError && (
+        <div
+          className="status-message error"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '15px', flexWrap: 'wrap' }}
+        >
+          <span><i className="fas fa-exclamation-triangle" style={{ marginRight: '6px' }}></i>{searchError}</span>
+          <button
+            onClick={handleRetrySearch}
+            className="btn-secondary"
+            style={{ padding: '6px 14px', fontSize: '13px', whiteSpace: 'nowrap' }}
+          >
+            <i className="fas fa-redo" style={{ marginRight: '6px' }}></i>
+            Retry
+          </button>
         </div>
       )}
 

@@ -1,5 +1,6 @@
 import React, { useState, useRef } from 'react';
 import { useAPI } from '../contexts/APIContext';
+import { storageService } from '../services/storageService';
 import { SubtitleLanguage } from '../services/api';
 
 interface FileSearchFormProps {
@@ -84,9 +85,14 @@ async function calculateMovieHashBrowser(file: File): Promise<string> {
 }
 
 function FileSearchForm({ onSearch, isLoading, languageOptions, languagesLoading, defaultLanguage }: FileSearchFormProps) {
-  const [selectedFile, setSelectedFile] = useState<FileInfo | null>(null);
+  // Restore the previous file + language after a reload. The movie hash is all
+  // a file search needs, so re-picking the file is NOT required.
+  const restored = storageService.getSearchSession()?.fileForm;
+  const [selectedFile, setSelectedFile] = useState<FileInfo | null>(
+    restored ? { name: restored.fileName, size: restored.fileSize, hash: restored.hash } : null
+  );
   const [isCalculatingHash, setIsCalculatingHash] = useState(false);
-  const [language, setLanguage] = useState(defaultLanguage || '');
+  const [language, setLanguage] = useState(restored ? restored.language : (defaultLanguage || ''));
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -122,10 +128,19 @@ function FileSearchForm({ onSearch, isLoading, languageOptions, languagesLoading
 
       const hash = await calculateMovieHashBrowser(file);
 
-      setSelectedFile({
+      const info: FileInfo = {
         name: file.name,
         size: file.size,
         hash: hash,
+      };
+      setSelectedFile(info);
+      storageService.saveSearchSession({
+        fileForm: {
+          fileName: info.name,
+          fileSize: info.size,
+          hash: hash,
+          language,
+        },
       });
     } catch (error: any) {
       console.error('Error processing file:', error);
@@ -173,6 +188,7 @@ function FileSearchForm({ onSearch, isLoading, languageOptions, languagesLoading
   const handleClear = () => {
     setSelectedFile(null);
     setError(null);
+    storageService.saveSearchSession({ fileForm: undefined });
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
@@ -188,6 +204,16 @@ function FileSearchForm({ onSearch, isLoading, languageOptions, languagesLoading
   const handleLanguageChange = (newLanguage: string) => {
     setLanguage(newLanguage);
     updateConfig({ lastUsedLanguage: newLanguage });
+    if (selectedFile?.hash) {
+      storageService.saveSearchSession({
+        fileForm: {
+          fileName: selectedFile.name,
+          fileSize: selectedFile.size,
+          hash: selectedFile.hash,
+          language: newLanguage,
+        },
+      });
+    }
   };
 
   return (

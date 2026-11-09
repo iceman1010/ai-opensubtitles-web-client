@@ -1,3 +1,5 @@
+import type { SubtitleSearchParams, FeatureSearchParams } from './api/types';
+
 export interface AppConfig {
   username?: string;
   password?: string;
@@ -36,6 +38,8 @@ const PENDING_JOB_KEY = 'ai_opensubtitles_pending_job';
 const SINGLE_DRAFT_KEY = 'ai_opensubtitles_single_draft';
 const BATCH_SETTINGS_KEY = 'ai_opensubtitles_batch_settings';
 const BATCH_QUEUE_KEY = 'ai_opensubtitles_batch_queue';
+const SEARCH_SESSION_KEY = 'ai_opensubtitles_search_session';
+const SEARCH_RESULTS_KEY = 'ai_opensubtitles_search_results';
 const TOKEN_VALIDITY_HOURS = 6;
 
 // A server-side job (transcription/translation) that was submitted but whose
@@ -177,6 +181,91 @@ function isValidSingleFileDraft(value: any): value is SingleFileDraft {
     (value.detectedLanguage === undefined ||
       (typeof value.detectedLanguage.name === 'string' &&
         typeof value.detectedLanguage.ISO_639_1 === 'string'))
+  );
+}
+
+// ── Search screen session state ──
+// Kept in sessionStorage (not localStorage): it must survive a reload but not
+// leak into new tabs or reappear days later. Searches are free, so the last
+// search can simply be re-run when its cached results have expired.
+export type SearchTabId = 'subtitles' | 'features' | 'file';
+
+export interface SearchFormSnapshot {
+  query: string;
+  languages: string;
+  imdb_id: string;
+  parent_imdb_id: string;
+  year: string;
+  type: string;
+  showAdvanced: boolean;
+}
+
+export type SearchLastSearch =
+  | { kind: 'subtitles'; params: SubtitleSearchParams; page: number; submittedAt: number }
+  | { kind: 'features'; params: FeatureSearchParams; page: number; submittedAt: number }
+  | { kind: 'file'; moviehash: string; language: string; fileName: string; page: number; submittedAt: number };
+
+export interface SearchSessionSnapshot {
+  activeTab: SearchTabId;
+  /** Only set when the user actually submitted a search — drives re-running it */
+  lastSearch?: SearchLastSearch;
+  /** Form draft, written on every change so a reload never loses typed input */
+  form?: SearchFormSnapshot;
+  /** File-tab draft: the hash is all a file search needs, so this fully resumes */
+  fileForm?: { fileName: string; fileSize: number; hash: string; language: string };
+  updatedAt: number;
+}
+
+// Cached results of the last search, restored instantly on reload. Short TTL —
+// expiring results are simply re-fetched instead of being shown stale.
+export interface SearchResultsSnapshot {
+  tab: SearchTabId;
+  results: unknown[];
+  totalPages: number;
+  page: number;
+  cachedAt: number;
+}
+
+const SEARCH_TABS: SearchTabId[] = ['subtitles', 'features', 'file'];
+
+function isValidSearchLastSearch(value: any): value is SearchLastSearch {
+  if (!value || typeof value !== 'object') return false;
+  if (value.kind !== 'subtitles' && value.kind !== 'features' && value.kind !== 'file') return false;
+  if (typeof value.page !== 'number' || isNaN(value.page)) return false;
+  if (typeof value.submittedAt !== 'number' || isNaN(value.submittedAt)) return false;
+  if (value.kind === 'file') {
+    return (
+      typeof value.moviehash === 'string' && value.moviehash.length > 0 &&
+      typeof value.language === 'string' &&
+      typeof value.fileName === 'string'
+    );
+  }
+  return !!value.params && typeof value.params === 'object';
+}
+
+function isValidSearchSession(value: any): value is SearchSessionSnapshot {
+  return (
+    value &&
+    SEARCH_TABS.includes(value.activeTab) &&
+    typeof value.updatedAt === 'number' && !isNaN(value.updatedAt) &&
+    (value.lastSearch === undefined || isValidSearchLastSearch(value.lastSearch)) &&
+    (value.form === undefined ||
+      (value.form && typeof value.form.query === 'string' && typeof value.form.languages === 'string')) &&
+    (value.fileForm === undefined ||
+      (value.fileForm &&
+        typeof value.fileForm.fileName === 'string' &&
+        typeof value.fileForm.hash === 'string'))
+  );
+}
+
+function isValidSearchResults(value: any): value is SearchResultsSnapshot {
+  return (
+    value &&
+    SEARCH_TABS.includes(value.tab) &&
+    Array.isArray(value.results) &&
+    typeof value.totalPages === 'number' && !isNaN(value.totalPages) &&
+    typeof value.page === 'number' && !isNaN(value.page) &&
+    typeof value.cachedAt === 'number' && !isNaN(value.cachedAt)
   );
 }
 
@@ -400,6 +489,89 @@ class StorageService {
   clearSingleFileDraft(): void {
     try {
       localStorage.removeItem(SINGLE_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  // ── Search screen session (sessionStorage: survives reloads, not new tabs) ──
+
+  getSearchSession(): SearchSessionSnapshot | null {
+    try {
+      const raw = sessionStorage.getItem(SEARCH_SESSION_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!isValidSearchSession(parsed)) {
+        this.clearSearchSession();
+        return null;
+      }
+      return parsed;
+    } catch {
+      this.clearSearchSession();
+      return null;
+    }
+  }
+
+  saveSearchSession(partial: Partial<SearchSessionSnapshot>): void {
+    try {
+      const current = this.getSearchSession();
+      // `in` checks let callers explicitly clear a field by passing undefined
+      const merged: SearchSessionSnapshot = {
+        activeTab: partial.activeTab ?? current?.activeTab ?? 'features',
+        lastSearch: 'lastSearch' in partial ? partial.lastSearch : current?.lastSearch,
+        form: 'form' in partial ? partial.form : current?.form,
+        fileForm: 'fileForm' in partial ? partial.fileForm : current?.fileForm,
+        updatedAt: Date.now(),
+      };
+      sessionStorage.setItem(SEARCH_SESSION_KEY, JSON.stringify(merged));
+    } catch (error) {
+      console.error('Failed to save search session:', error);
+    }
+  }
+
+  clearSearchSession(): void {
+    try {
+      sessionStorage.removeItem(SEARCH_SESSION_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  getSearchResultsCache(): SearchResultsSnapshot | null {
+    try {
+      const raw = sessionStorage.getItem(SEARCH_RESULTS_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!isValidSearchResults(parsed)) {
+        this.clearSearchResultsCache();
+        return null;
+      }
+      return parsed;
+    } catch {
+      this.clearSearchResultsCache();
+      return null;
+    }
+  }
+
+  saveSearchResultsCache(snapshot: SearchResultsSnapshot): void {
+    try {
+      const serialized = JSON.stringify(snapshot);
+      // Don't let huge result sets break the session quota — falling back to
+      // a fresh search is always possible, so skip the cache instead.
+      if (serialized.length > 2 * 1024 * 1024) {
+        this.clearSearchResultsCache();
+        return;
+      }
+      sessionStorage.setItem(SEARCH_RESULTS_KEY, serialized);
+    } catch (error) {
+      console.error('Failed to save search results cache:', error);
+      this.clearSearchResultsCache();
+    }
+  }
+
+  clearSearchResultsCache(): void {
+    try {
+      sessionStorage.removeItem(SEARCH_RESULTS_KEY);
     } catch {
       // ignore
     }

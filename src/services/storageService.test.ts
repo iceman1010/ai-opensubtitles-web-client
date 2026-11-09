@@ -332,4 +332,130 @@ describe('StorageService', () => {
       expect(storageService.getSingleFileDraft()).toBeNull();
     });
   });
+
+  describe('searchSession', () => {
+    it('returns null when nothing stored', () => {
+      expect(storageService.getSearchSession()).toBeNull();
+      expect(storageService.getSearchResultsCache()).toBeNull();
+    });
+
+    it('saves and merges session fields', () => {
+      storageService.saveSearchSession({
+        activeTab: 'subtitles',
+        lastSearch: {
+          kind: 'subtitles',
+          params: { query: 'matrix', languages: 'en' },
+          page: 0,
+          submittedAt: Date.now(),
+        },
+      });
+      storageService.saveSearchSession({
+        form: {
+          query: 'matrix',
+          languages: 'en',
+          imdb_id: '',
+          parent_imdb_id: '',
+          year: '',
+          type: '',
+          showAdvanced: true,
+        },
+      });
+
+      const session = storageService.getSearchSession();
+      expect(session?.activeTab).toBe('subtitles');
+      expect(session?.lastSearch?.kind).toBe('subtitles');
+      expect(session?.form?.showAdvanced).toBe(true);
+    });
+
+    it('round-trips a file search draft', () => {
+      storageService.saveSearchSession({
+        activeTab: 'file',
+        fileForm: { fileName: 'movie.mkv', fileSize: 1234, hash: 'aabbccdd', language: 'cs' },
+        lastSearch: {
+          kind: 'file',
+          moviehash: 'aabbccdd',
+          language: 'cs',
+          fileName: 'movie.mkv',
+          page: 0,
+          submittedAt: Date.now(),
+        },
+      });
+      const session = storageService.getSearchSession();
+      expect(session?.fileForm?.hash).toBe('aabbccdd');
+      expect(session?.lastSearch?.kind).toBe('file');
+    });
+
+    it('allows explicitly clearing a field', () => {
+      storageService.saveSearchSession({
+        fileForm: { fileName: 'movie.mkv', fileSize: 1, hash: 'h', language: 'en' },
+      });
+      storageService.saveSearchSession({ fileForm: undefined });
+      expect(storageService.getSearchSession()?.fileForm).toBeUndefined();
+    });
+
+    it('clears the session on invalid JSON', () => {
+      sessionStorage.setItem('ai_opensubtitles_search_session', '{not json');
+      expect(storageService.getSearchSession()).toBeNull();
+      expect(sessionStorage.getItem('ai_opensubtitles_search_session')).toBeNull();
+    });
+
+    it('rejects an invalid lastSearch and clears the session', () => {
+      sessionStorage.setItem(
+        'ai_opensubtitles_search_session',
+        JSON.stringify({
+          activeTab: 'subtitles',
+          lastSearch: { kind: 'wat', page: 0, submittedAt: Date.now() },
+          updatedAt: Date.now(),
+        })
+      );
+      expect(storageService.getSearchSession()).toBeNull();
+    });
+
+    it('clearSearchSession removes the stored session', () => {
+      storageService.saveSearchSession({ activeTab: 'features' });
+      storageService.clearSearchSession();
+      expect(storageService.getSearchSession()).toBeNull();
+    });
+  });
+
+  describe('searchResultsCache', () => {
+    it('round-trips cached results', () => {
+      storageService.saveSearchResultsCache({
+        tab: 'subtitles',
+        results: [{ id: 1 }, { id: 2 }],
+        totalPages: 1,
+        page: 0,
+        cachedAt: Date.now(),
+      });
+      const cache = storageService.getSearchResultsCache();
+      expect(cache?.tab).toBe('subtitles');
+      expect(cache?.results).toHaveLength(2);
+    });
+
+    it('clears invalid JSON', () => {
+      sessionStorage.setItem('ai_opensubtitles_search_results', '{not json');
+      expect(storageService.getSearchResultsCache()).toBeNull();
+      expect(sessionStorage.getItem('ai_opensubtitles_search_results')).toBeNull();
+    });
+
+    it('rejects a non-array results payload', () => {
+      sessionStorage.setItem(
+        'ai_opensubtitles_search_results',
+        JSON.stringify({ tab: 'subtitles', results: {}, totalPages: 1, page: 0, cachedAt: Date.now() })
+      );
+      expect(storageService.getSearchResultsCache()).toBeNull();
+    });
+
+    it('clearSearchResultsCache removes the cache', () => {
+      storageService.saveSearchResultsCache({
+        tab: 'features',
+        results: [],
+        totalPages: 0,
+        page: 0,
+        cachedAt: Date.now(),
+      });
+      storageService.clearSearchResultsCache();
+      expect(storageService.getSearchResultsCache()).toBeNull();
+    });
+  });
 });
