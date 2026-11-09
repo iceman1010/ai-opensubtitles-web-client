@@ -191,13 +191,21 @@ function AppContent({
     }
   }, [estimatedCost]);
 
-  // Auto-login on mount
+  // Auto-login on mount. initialAuthDone gates ProtectedRoute's loading
+  // state: without it, the very first render (not yet authenticated) would
+  // bounce every protected URL to /login before auto-login even starts —
+  // a reload on /batch (or any screen) would land the user back on "/".
+  const [initialAuthDone, setInitialAuthDone] = useState(false);
   useEffect(() => {
-    if (hasCredentials) {
-      autoLogin();
-    } else {
-      tokenLogin();
-    }
+    const run = async () => {
+      if (hasCredentials) {
+        await autoLogin();
+      } else {
+        await tokenLogin();
+      }
+      setInitialAuthDone(true);
+    };
+    void run();
   }, [hasCredentials, autoLogin, tokenLogin]);
 
   // Track API activity for logo glow and status bar
@@ -290,7 +298,9 @@ function AppContent({
       const success = await login(username, password, apiKey, rememberMe);
       if (success) {
         setConfig(storageService.getConfig());
-        navigate('/'); // Navigate to main screen on success
+        // Return to the page the user was trying to reach (if any)
+        const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname;
+        navigate(from && from !== '/login' ? from : '/');
         return true;
       }
       return false;
@@ -314,9 +324,11 @@ function AppContent({
 
   const isLoginPage = location.pathname === '/login';
 
-  // Redirect from login page to home if authenticated
+  // Redirect from login page once authenticated — back to where the user was
+  // trying to go (saved by ProtectedRoute), or home
   if (isLoginPage && isAuthenticated && !isAuthenticating) {
-    return <Navigate to="/" replace />;
+    const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname;
+    return <Navigate to={from && from !== '/login' ? from : '/'} replace />;
   }
 
   return (
@@ -478,7 +490,7 @@ function AppContent({
           } />
           
           <Route path="/" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Transcription & Translation" description="Upload and process single video or audio files." />
               {config && (
                 <MainScreen
@@ -494,7 +506,7 @@ function AppContent({
           } />
 
           <Route path="/batch" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Batch Processing" description="Process multiple files at once." />
               {config && (
                 <BatchScreen
@@ -508,7 +520,7 @@ function AppContent({
           } />
 
           <Route path="/recent" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Recent Media" description="View your recently processed media files." />
               {config && (
                 <RecentMedia
@@ -520,7 +532,7 @@ function AppContent({
           } />
 
           <Route path="/search" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Search" description="Search for subtitles in the OpenSubtitles database." />
               {config && (
                 <Search
@@ -531,14 +543,14 @@ function AppContent({
           } />
 
           <Route path="/info" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Info" description="AI model information and pricing details." />
               <Info setAppProcessing={setAppProcessing} />
             </ProtectedRoute>
           } />
 
           <Route path="/credits" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Credits" description="Manage your AI OpenSubtitles credits." />
               {config && (
                 <Credits
@@ -551,21 +563,21 @@ function AppContent({
           } />
           
           <Route path="/preferences" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Preferences" description="Configure application settings." />
               <Preferences setAppProcessing={setAppProcessing} />
             </ProtectedRoute>
           } />
 
           <Route path="/help" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Help" description="Help and documentation for using AI OpenSubtitles." />
               <Help />
             </ProtectedRoute>
           } />
 
           <Route path="/support" element={
-            <ProtectedRoute isAuthenticated={isAuthenticated}>
+            <ProtectedRoute isAuthenticated={isAuthenticated} isLoading={isAuthenticating || !initialAuthDone}>
               <SEO title="Support" description="Contact our support team for assistance." />
               <Support />
             </ProtectedRoute>

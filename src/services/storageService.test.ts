@@ -243,6 +243,14 @@ describe('StorageService', () => {
       expect(localStorage.getItem('ai_opensubtitles_batch_queue')).toBeNull();
     });
 
+    it('round-trips a detected language', () => {
+      storageService.saveBatchQueueSnapshot([
+        { ...validItem, detectedLanguage: { name: 'Czech', native: 'čeština', ISO_639_1: 'cs' } },
+      ]);
+      const snapshot = storageService.getBatchQueueSnapshot();
+      expect(snapshot[0].detectedLanguage?.ISO_639_1).toBe('cs');
+    });
+
     it('drops invalid items and keeps valid ones', () => {
       localStorage.setItem(
         'ai_opensubtitles_batch_queue',

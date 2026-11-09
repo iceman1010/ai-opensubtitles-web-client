@@ -210,6 +210,7 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
         characterCount: item.characterCount,
         creditsUsed: item.creditsUsed,
         selectedSourceLanguage: item.selectedSourceLanguage,
+        detectedLanguage: item.detectedLanguage as BatchFile['detectedLanguage'],
       };
 
       if (item.status === 'completed') {
@@ -227,11 +228,13 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
         });
       } else {
         // pending / detecting / processing rows were never (fully) submitted —
-        // the File object is gone, so remind the user to re-add the file
+        // the File object is gone, so remind the user to re-add the file.
+        // A same-name re-add inherits language/settings automatically (see
+        // addFileToQueue), so re-running detection is not needed.
         restoredRows.push({
           ...base,
           status: 'skipped' as const,
-          error: 'Interrupted by a page reload — re-add this file to process it (already-completed jobs are in Recent Media)',
+          error: 'Not submitted before the page reloaded — re-add this file (same name) and its language selection is restored automatically',
         });
       }
     }
@@ -260,6 +263,9 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
       characterCount: f.characterCount,
       creditsUsed: f.creditsUsed,
       selectedSourceLanguage: f.selectedSourceLanguage,
+      detectedLanguage: f.detectedLanguage
+        ? { name: f.detectedLanguage.name, native: f.detectedLanguage.native, ISO_639_1: f.detectedLanguage.ISO_639_1 }
+        : undefined,
       error: f.error,
       outputFileName: f.outputFileName,
       resultUrl: f.resultUrl,
@@ -471,6 +477,14 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
     );
   }, [langDetection, queueManager.setDetectedLanguageForFile, batchSettings.transcriptionModel, batchSettings.translationModel, api.transcriptionInfo, api.translationInfo]);
 
+  // Clear the rows restored from a previous session (reminder rows and
+  // restored results) — one-click fresh start for users who don't want to
+  // continue. Newly added real files are kept.
+  const handleClearRestoredRows = useCallback(() => {
+    if (processor.isProcessing) return;
+    queueManager.setQueue(prev => prev.filter(f => !f.restored));
+  }, [processor.isProcessing, queueManager.setQueue]);
+
   const handleStartProcessing = useCallback(() => {
     // ── Re-submission guard ──
     // Never start a new batch while a previous job is still pending: each
@@ -604,6 +618,31 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
           onTranscriptionModelChange={handleManualTranscriptionModelChange}
           onTranslationModelChange={handleManualTranslationModelChange}
         />
+      )}
+
+      {/* Restored batch session — explain exactly what survived and what to
+          do; offer a one-click fresh start for users who don't want to */}
+      {queueManager.queue.some(f => f.restored) && !processor.isProcessing && (
+        <div
+          className="status-message info"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '15px', flexWrap: 'wrap' }}
+        >
+          <span>
+            This batch was restored from before the page reload. Finished results above stay
+            downloadable. Files that were still queued were <strong>not submitted</strong> — re-add
+            them (same file names) and their detected languages and settings are restored
+            automatically, so you can start right away.
+          </span>
+          <button
+            onClick={handleClearRestoredRows}
+            className="btn-secondary"
+            style={{ padding: '6px 14px', fontSize: '13px', whiteSpace: 'nowrap' }}
+            title="Remove the restored rows and start fresh"
+          >
+            <i className="fas fa-redo" style={{ marginRight: '6px' }}></i>
+            Start over
+          </button>
+        </div>
       )}
 
       {pendingJobNotice && (

@@ -119,6 +119,9 @@ export interface BatchQueueSnapshotItem {
   characterCount?: number;
   creditsUsed?: number;
   selectedSourceLanguage?: string;
+  /** Language detected before the reload — restored rows show it, and re-added
+   *  files with the same name inherit it (so detection doesn't have to re-run) */
+  detectedLanguage?: { name: string; native?: string; ISO_639_1?: string };
   error?: string;
   outputFileName?: string;
   resultUrl?: string;
@@ -133,7 +136,8 @@ function isValidBatchQueueItem(value: any): value is BatchQueueSnapshotItem {
     typeof value.name === 'string' && value.name.length > 0 &&
     (value.type === 'transcription' || value.type === 'translation') &&
     BATCH_QUEUE_STATUSES.includes(value.status) &&
-    (value.resultUrl === undefined || typeof value.resultUrl === 'string')
+    (value.resultUrl === undefined || typeof value.resultUrl === 'string') &&
+    (value.detectedLanguage === undefined || typeof value.detectedLanguage.name === 'string')
   );
 }
 

@@ -77,17 +77,29 @@ export const useQueueManager = ({
 
       const fileType = isSubtitleFile(file.name) ? 'translation' : 'transcription';
       const fileId = `${Date.now()}-${Math.random()}`;
+
+      // Re-adding a real file replaces its restored reminder row (same name).
+      // The new row inherits what the restored row knew (detected language,
+      // source-language selection, duration/character analysis) so the user
+      // doesn't have to re-run detection or re-pick languages — the file is
+      // ready to process immediately.
+      const restoredRow = prev.find(f =>
+        f.restored && f.name.toLowerCase() === file.name.toLowerCase(),
+      );
       const newFile: BatchFile = {
         id: fileId,
         file,
         name: file.name,
         type: fileType,
         status: 'pending',
+        ...(restoredRow?.detectedLanguage !== undefined ? { detectedLanguage: restoredRow.detectedLanguage } : {}),
+        ...(restoredRow?.selectedSourceLanguage !== undefined ? { selectedSourceLanguage: restoredRow.selectedSourceLanguage } : {}),
+        ...(restoredRow?.duration !== undefined ? { duration: restoredRow.duration } : {}),
+        ...(restoredRow?.characterCount !== undefined ? { characterCount: restoredRow.characterCount } : {}),
       };
 
-      // Re-adding a real file replaces its restored reminder row (same name)
       const updatedQueue = [
-        ...prev.filter(f => !(f.restored && f.name.toLowerCase() === file.name.toLowerCase())),
+        ...prev.filter(f => f !== restoredRow),
         newFile,
       ];
 

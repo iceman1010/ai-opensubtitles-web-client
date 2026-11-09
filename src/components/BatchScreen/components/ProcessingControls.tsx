@@ -97,12 +97,15 @@ export const ProcessingControls: React.FC<ProcessingControlsProps> = ({
 
           <button
             onClick={!isProcessing ? onStart : onStop}
-            disabled={!isProcessing && (queue.length === 0 || (!batchSettings.transcriptionModel && !batchSettings.translationModel))}
+            disabled={!isProcessing && (queue.length === 0 || queue.every(f => f.restored) || (!batchSettings.transcriptionModel && !batchSettings.translationModel))}
+            title={!isProcessing && queue.length > 0 && queue.every(f => f.restored)
+              ? 'Re-add your files (same names) to process them — restored rows are not re-submitted'
+              : undefined}
             style={{
               padding: '10px 20px',
               backgroundColor: isProcessing ? 'var(--danger-color)' : 'var(--success-color)',
               color: 'white', border: 'none', borderRadius: '4px',
-              cursor: (!isProcessing && (queue.length === 0 || (!batchSettings.transcriptionModel && !batchSettings.translationModel))) ? 'not-allowed' : 'pointer',
+              cursor: (!isProcessing && (queue.length === 0 || queue.every(f => f.restored) || (!batchSettings.transcriptionModel && !batchSettings.translationModel))) ? 'not-allowed' : 'pointer',
               fontSize: '16px', minWidth: '180px',
             }}
           >
