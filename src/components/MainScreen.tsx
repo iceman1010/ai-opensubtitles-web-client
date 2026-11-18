@@ -17,6 +17,7 @@ import QualityReportModal from './QualityReportModal';
 import { isVideoFile, isAudioFile, isSubtitleFile, isAudioVideoFile } from '../utils/fileTypeUtils';
 import { consolidateLanguages, getBestVariantForApi } from '../utils/languageMapper';
 import { storageService, PendingJob, SingleFileDraft } from '../services/storageService';
+import { POSSIBLY_SUBMITTED_WARNING } from '../utils/networkUtils';
 
 interface QualitySummary {
   quality?: QualityReport;
@@ -136,6 +137,9 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   const jobCompletedRef = useRef(false);
   const isPollingRef = useRef(false);
   const pollInFlightRef = useRef(false);
+  // Closes the double-click window before isProcessing state re-renders the
+  // Process button into Stop — a second submission would be charged again.
+  const isSubmittingRef = useRef(false);
   const visibilityHandlerRef = useRef<(() => void) | null>(null);
   const pollingIntervalMs = (config.pollingIntervalSeconds || 10) * 1000;
   const pollingTimeoutMs = (config.pollingTimeoutSeconds || 7200) * 1000;
@@ -724,6 +728,9 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
 
   // ── Process file (transcription or translation) ──
   const handleProcess = async () => {
+    // Re-entrancy guard: two rapid clicks before the button swaps to Stop
+    // would submit the paid job twice.
+    if (isSubmittingRef.current) return;
     if (!selectedFile || !fileType) return;
 
     // ── Re-submission guard ──
@@ -763,6 +770,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     }
 
     setIsProcessing(true);
+    isSubmittingRef.current = true;
     setAppProcessing(true, fileType === 'transcription' ? 'Transcribing...' : 'Translating...');
     setStatusMessage({ type: 'info', message: 'Processing file...' });
     setQualitySummary(null);
@@ -827,7 +835,14 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
         const errorMessages = result.errors?.map((e: any) =>
           typeof e === 'string' ? e : e.message || e.toString()
         ).join(', ') || `${fileType} failed`;
-        throw new Error(errorMessages);
+
+        // Ambiguous failure (no rejection response): the task may still have
+        // been created and charged server-side — warn before the user retries.
+        const detail = result.possiblySubmitted
+          ? `${errorMessages} — ${POSSIBLY_SUBMITTED_WARNING}`
+          : errorMessages;
+
+        throw new Error(detail);
       }
 
       if (result.status === 'COMPLETED' && result.data) {
@@ -878,6 +893,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
         message: `${fileType === 'transcription' ? 'Transcription' : 'Translation'} failed: ${error.message || 'Processing failed'}`
       });
     } finally {
+      isSubmittingRef.current = false;
       if (!isPollingMode) {
         setIsProcessing(false);
         setAppProcessing(false);

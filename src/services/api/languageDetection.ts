@@ -1,9 +1,12 @@
-import { apiRequestWithRetry, getUserFriendlyErrorMessage } from '../../utils/networkUtils';
+import { apiRequestWithRetry, NO_AUTO_RETRY } from '../../utils/networkUtils';
 import { rethrowIfAuthError } from './helpers';
 import type { ApiContext, APIResponse, LanguageDetectionResult } from './types';
 
 export async function detectLanguage(ctx: ApiContext, file: File | Blob, duration?: number): Promise<APIResponse<LanguageDetectionResult>> {
   try {
+    // Never auto-retry task initiation: if the response was lost after the
+    // server accepted the upload, a detection task may already exist —
+    // a retry would submit a duplicate task.
     return await apiRequestWithRetry(async () => {
       const formData = new FormData();
       formData.append('file', file, (file as File).name || 'audio.mp3');
@@ -21,7 +24,7 @@ export async function detectLanguage(ctx: ApiContext, file: File | Blob, duratio
         throw error;
       }
       return await response.json();
-    }, 'Detect Language', 3);
+    }, 'Detect Language', NO_AUTO_RETRY);
   } catch (error: any) {
     rethrowIfAuthError(error);
     let errorMessage = error.message || 'Language detection failed';

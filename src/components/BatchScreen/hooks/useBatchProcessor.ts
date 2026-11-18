@@ -4,6 +4,7 @@ import { BatchFile, BatchSettings, BatchScreenConfig, BatchStats } from '../type
 import { isVideoFile, isAudioFile } from '../../../utils/fileTypeUtils';
 import { resolveLanguageForApi } from '../../../utils/languageMapper';
 import { storageService, PendingJob } from '../../../services/storageService';
+import { POSSIBLY_SUBMITTED_WARNING } from '../../../utils/networkUtils';
 
 interface BatchProcessorApi {
   initiateTranscription: (file: File | Blob, options: any) => Promise<any>;
@@ -288,7 +289,11 @@ export const useBatchProcessor = ({
     });
 
     if (initResult.status === 'ERROR') {
-      throw new Error(initResult.errors?.join(', ') || 'Transcription initiation failed');
+      const initiationError = new Error(initResult.errors?.join(', ') || 'Transcription initiation failed');
+      if (initResult.possiblySubmitted) {
+        (initiationError as any).possiblySubmitted = true;
+      }
+      throw initiationError;
     }
 
     if (initResult.correlation_id) {
@@ -346,7 +351,11 @@ export const useBatchProcessor = ({
       });
 
       if (translationInitResult.status === 'ERROR') {
-        throw new Error(translationInitResult.errors?.join(', ') || 'Translation initiation failed');
+        const initiationError = new Error(translationInitResult.errors?.join(', ') || 'Translation initiation failed');
+        if (translationInitResult.possiblySubmitted) {
+          (initiationError as any).possiblySubmitted = true;
+        }
+        throw initiationError;
       }
 
       if (translationInitResult.correlation_id) {
@@ -425,7 +434,11 @@ export const useBatchProcessor = ({
     });
 
     if (initResult.status === 'ERROR') {
-      throw new Error(initResult.errors?.join(', ') || 'Translation initiation failed');
+      const initiationError = new Error(initResult.errors?.join(', ') || 'Translation initiation failed');
+      if (initResult.possiblySubmitted) {
+        (initiationError as any).possiblySubmitted = true;
+      }
+      throw initiationError;
     }
 
     if (initResult.correlation_id) {
@@ -493,6 +506,15 @@ export const useBatchProcessor = ({
     getTranslationLanguageNameSync: (model: string, code: string) => string | undefined,
     getTranscriptionLanguageNameSync: (model: string, code: string) => string | undefined,
   ) => {
+    // Re-entrancy guard: a rapid double-click before the isProcessing state
+    // re-renders the controls could launch two concurrent driver loops and
+    // submit every file in the queue twice (each submission is charged again).
+    if (processingRef.current) {
+      const { logger } = await import('../../../utils/errorLogger');
+      logger.warn('BatchScreen', 'Batch processing already running, ignoring duplicate start request');
+      return;
+    }
+
     if (files.length === 0) return;
 
     // Rows restored from a previous session's snapshot are display-only —
@@ -569,8 +591,16 @@ export const useBatchProcessor = ({
         } catch (error: any) {
           const { logger } = await import('../../../utils/errorLogger');
           logger.error('BatchScreen', `Failed to process file: ${file.name}`, error);
+
+          // Ambiguous initiation failure: the task may still have been created
+          // and charged server-side — warn before the user retries the file.
+          let fileError = error.message || 'Processing failed';
+          if ((error as any).possiblySubmitted) {
+            fileError += ` — ${POSSIBLY_SUBMITTED_WARNING}`;
+          }
+
           setQueue(prev => prev.map(f =>
-            f.id === file.id ? { ...f, status: 'error' as const, error: error.message || 'Processing failed' } : f,
+            f.id === file.id ? { ...f, status: 'error' as const, error: fileError } : f,
           ));
           if (batchSettingsRef.current?.abortOnError) throw error;
         }

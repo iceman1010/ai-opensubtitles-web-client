@@ -1,5 +1,5 @@
 import CacheManager from '../cache';
-import { apiRequestWithRetry, getUserFriendlyErrorMessage } from '../../utils/networkUtils';
+import { apiRequestWithRetry, getUserFriendlyErrorMessage, mayRequestHaveReachedServer, NO_AUTO_RETRY } from '../../utils/networkUtils';
 import { logger } from '../../utils/errorLogger';
 import { rethrowIfAuthError } from './helpers';
 import type {
@@ -46,6 +46,9 @@ export async function initiateTranscription(ctx: ApiContext, audioFile: File | B
     CacheManager.removeByPrefix('recent_media');
     CacheManager.removeByPrefix('recent_activities');
 
+    // Never auto-retry task initiation: if the response was lost after the
+    // server accepted the upload, a task may already exist and be charged —
+    // a retry would submit a duplicate paid task.
     return await apiRequestWithRetry(async () => {
       const formData = new FormData();
       formData.append('file', audioFile, (audioFile as File).name || 'audio.mp3');
@@ -65,14 +68,14 @@ export async function initiateTranscription(ctx: ApiContext, audioFile: File | B
         throw error;
       }
       return await response.json();
-    }, 'Initiate Transcription', 3);
+    }, 'Initiate Transcription', NO_AUTO_RETRY);
   } catch (error: any) {
     rethrowIfAuthError(error);
     let errorMessage = error.message || 'Transcription failed';
     if (error.responseText) {
       try { const parsed = JSON.parse(error.responseText); errorMessage = parsed.error || parsed.message || (parsed.errors && parsed.errors.join(', ')) || errorMessage; } catch { errorMessage = error.responseText || errorMessage; }
     }
-    return { status: 'ERROR', errors: [errorMessage] };
+    return { status: 'ERROR', errors: [errorMessage], possiblySubmitted: mayRequestHaveReachedServer(error) };
   }
 }
 
