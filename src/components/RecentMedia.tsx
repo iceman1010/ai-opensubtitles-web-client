@@ -3,6 +3,7 @@ import { useAPI } from '../contexts/APIContext';
 import { UncontrolledTreeEnvironment, StaticTreeDataProvider, Tree, TreeItem, TreeItemIndex } from 'react-complex-tree';
 import 'react-complex-tree/lib/style-modern.css';
 import { logger } from '../utils/errorLogger';
+import { track } from '../utils/analytics';
 import { saveTextFile } from '../hooks/useFileHandler';
 import SubtitlePreviewModal from './SubtitlePreviewModal';
 
@@ -138,6 +139,7 @@ function RecentMedia({ setAppProcessing, isVisible = true }: RecentMediaProps) {
 
       if (result.success && result.content) {
         saveTextFile(result.content, fileName);
+        track('result_downloaded', { source: 'dashboard' });
         logger.info('RECENT_MEDIA', `File downloaded: ${fileName}`);
         setAppProcessing(true, `Downloaded ${fileName} successfully!`);
         setTimeout(() => {
@@ -192,6 +194,7 @@ function RecentMedia({ setAppProcessing, isVisible = true }: RecentMediaProps) {
   const handlePreviewDownload = useCallback(() => {
     if (previewContent && previewFileName) {
       saveTextFile(previewContent, previewFileName);
+      track('result_downloaded', { source: 'dashboard_preview' });
     }
   }, [previewContent, previewFileName]);
 

@@ -11,6 +11,7 @@ import SubtitlePreviewModal from './SubtitlePreviewModal';
 import DownloadQueueBar from './DownloadQueueBar';
 import { saveTextFile } from '../hooks/useFileHandler';
 import { logger } from '../utils/errorLogger';
+import { track } from '../utils/analytics';
 import { isFileSystemAccessSupported, pickDownloadFolder, writeFileToHandle } from '../utils/fileSystemAccess';
 
 interface SearchProps {
@@ -165,6 +166,12 @@ function Search({ setAppProcessing }: SearchProps) {
           storageService.saveSearchSession({
             lastSearch: { kind: 'subtitles', params, page: targetPage, submittedAt },
           });
+          track('search', {
+            search_term: params.query || '',
+            search_mode: 'subtitles',
+            search_language: params.languages || '',
+            result_count: response.data.total_count ?? dataArray.length,
+          });
         } else {
           console.error('Search failed:', response.error);
           setSearchError(response.error || 'Search failed. Please try again.');
@@ -261,6 +268,12 @@ function Search({ setAppProcessing }: SearchProps) {
           });
           storageService.saveSearchSession({
             lastSearch: { kind: 'features', params, page: targetPage, submittedAt },
+          });
+          track('search', {
+            search_term: params.query || '',
+            search_mode: 'features',
+            search_language: '',
+            result_count: response.data.total_count ?? dataArray.length,
           });
         } else {
           console.error('Feature search failed:', response.error);
@@ -371,6 +384,12 @@ function Search({ setAppProcessing }: SearchProps) {
         storageService.saveSearchSession({
           lastSearch: { kind: 'file', moviehash, language, fileName, page: targetPage, submittedAt },
         });
+        track('search', {
+          search_term: '',
+          search_mode: 'subtitles',
+          search_language: language || '',
+          result_count: response.data.total_count ?? dataArray.length,
+        });
       } else {
         console.error('File search failed:', response.error);
         setSearchError(response.error || 'Search failed. Please try again.');
@@ -417,6 +436,11 @@ function Search({ setAppProcessing }: SearchProps) {
 
         const defaultFileName = fileName.endsWith('.srt') ? fileName : `${fileName}.srt`;
         saveTextFile(content, defaultFileName);
+        const matched = allSearchResults.find(r => r.attributes.files?.some(f => f.file_id === fileId));
+        track('subtitle_downloaded', {
+          source: 'search_results',
+          language: matched?.attributes.language || '',
+        });
 
         if (remaining !== undefined) {
           setAppProcessing(true, `Downloaded - ${remaining} downloads remaining`);
@@ -474,6 +498,7 @@ function Search({ setAppProcessing }: SearchProps) {
   const handlePreviewDownload = () => {
     if (previewContent && previewFileName) {
       saveTextFile(previewContent, previewFileName);
+      track('subtitle_downloaded', { source: 'search_preview' });
     }
   };
 
@@ -567,6 +592,11 @@ function Search({ setAppProcessing }: SearchProps) {
           saveTextFile(content, fileName);
           await new Promise(resolve => setTimeout(resolve, 500));
         }
+
+        track('subtitle_downloaded', {
+          source: 'search_results',
+          language: item.attributes.language || '',
+        });
 
         completed++;
         setBatchProgress({ current: completed, total });

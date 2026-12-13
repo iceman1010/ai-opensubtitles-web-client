@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import FileSelector from '../FileSelector';
 import { LanguageInfo, ServicesInfo } from '../../services/api';
 import { logger } from '../../utils/errorLogger';
+import { track } from '../../utils/analytics';
 import { useAPI } from '../../contexts/APIContext';
 import { saveTextFile } from '../../hooks/useFileHandler';
 import * as fileFormatsConfig from '../../config/fileFormats.json';
@@ -417,6 +418,7 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
   const handlePreviewDownload = useCallback(() => {
     if (previewContent && previewFileName) {
       saveTextFile(previewContent, previewFileName);
+      track('result_downloaded', { source: 'job_preview' });
     }
   }, [previewContent, previewFileName]);
 
@@ -449,7 +451,10 @@ const BatchScreen: React.FC<BatchScreenProps> = ({ config, setAppProcessing, onP
         return;
       }
     }
-    if (content) saveTextFile(content, file.outputFileName);
+    if (content) {
+      saveTextFile(content, file.outputFileName);
+      track('result_downloaded', { source: 'job_page' });
+    }
   }, [api, queueManager.setQueue]);
 
   const downloadAllFiles = useCallback(async () => {

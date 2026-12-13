@@ -5,6 +5,7 @@ import { isVideoFile, isAudioFile } from '../../../utils/fileTypeUtils';
 import { resolveLanguageForApi } from '../../../utils/languageMapper';
 import { storageService, PendingJob } from '../../../services/storageService';
 import { POSSIBLY_SUBMITTED_WARNING } from '../../../utils/networkUtils';
+import { track } from '../../../utils/analytics';
 
 interface BatchProcessorApi {
   initiateTranscription: (file: File | Blob, options: any) => Promise<any>;
@@ -296,6 +297,13 @@ export const useBatchProcessor = ({
       throw initiationError;
     }
 
+    const transcriptionSubmittedAt = Date.now();
+    track('job_submitted', {
+      job_type: 'transcribe',
+      model: settings.transcriptionModel,
+      language: transcriptionLanguage || '',
+    });
+
     if (initResult.correlation_id) {
       // Persist so tracking survives reloads, crashes, and session expiry —
       // cleared once the result is delivered (or the job fails). Only display
@@ -308,7 +316,7 @@ export const useBatchProcessor = ({
         language: transcriptionLanguage || '',
         model: settings.transcriptionModel,
         format: settings.outputFormat,
-        submittedAt: Date.now(),
+        submittedAt: transcriptionSubmittedAt,
         fileSize: file.file.size,
         duration: file.duration,
       });
@@ -326,6 +334,12 @@ export const useBatchProcessor = ({
       throw new Error('No correlation ID received for transcription');
     }
 
+    track('job_completed', {
+      job_type: 'transcribe',
+      credits_spent: typeof transcriptionResult.data?.total_price === 'number' ? transcriptionResult.data.total_price : 0,
+      duration_s: Math.max(0, Math.round((Date.now() - transcriptionSubmittedAt) / 1000)),
+    });
+
     let outputContent = transcriptionResult.data?.return_content;
     if (!outputContent && transcriptionResult.data?.url) {
       const dl = await api.downloadFile(transcriptionResult.data.url);
@@ -340,11 +354,13 @@ export const useBatchProcessor = ({
 
       const translationApiLanguages = getTranslationLanguages(settings.translationModel);
 
+      const chainSourceLang = resolveLanguageForApi(
+        file.selectedSourceLanguage || file.detectedLanguage?.ISO_639_1,
+        translationApiLanguages,
+      );
+
       const translationInitResult = await api.initiateTranslation(subtitleBlob, {
-        translateFrom: resolveLanguageForApi(
-          file.selectedSourceLanguage || file.detectedLanguage?.ISO_639_1,
-          translationApiLanguages,
-        ),
+        translateFrom: chainSourceLang,
         translateTo: settings.targetLanguage,
         api: settings.translationModel,
         returnContent: true,
@@ -358,6 +374,14 @@ export const useBatchProcessor = ({
         throw initiationError;
       }
 
+      const chainSubmittedAt = Date.now();
+      track('job_submitted', {
+        job_type: 'translate',
+        model: settings.translationModel,
+        source_lang: chainSourceLang || '',
+        target_lang: settings.targetLanguage,
+      });
+
       if (translationInitResult.correlation_id) {
         storageService.savePendingJob({
           correlationId: translationInitResult.correlation_id,
@@ -367,7 +391,7 @@ export const useBatchProcessor = ({
           language: settings.targetLanguage,
           model: settings.translationModel,
           format: settings.outputFormat,
-          submittedAt: Date.now(),
+          submittedAt: chainSubmittedAt,
           fileSize: file.file.size,
           duration: file.duration,
         });
@@ -384,6 +408,12 @@ export const useBatchProcessor = ({
       } else {
         throw new Error('No correlation ID received for translation');
       }
+
+      track('job_completed', {
+        job_type: 'translate',
+        credits_spent: typeof translationResult.data?.total_price === 'number' ? translationResult.data.total_price : 0,
+        duration_s: Math.max(0, Math.round((Date.now() - chainSubmittedAt) / 1000)),
+      });
 
       outputContent = translationResult.data?.return_content;
       if (!outputContent && translationResult.data?.url) {
@@ -423,11 +453,13 @@ export const useBatchProcessor = ({
 
     const standaloneTranslationApiLanguages = getTranslationLanguages(settings.translationModel);
 
+    const standaloneSourceLang = resolveLanguageForApi(
+      file.selectedSourceLanguage || file.detectedLanguage?.ISO_639_1,
+      standaloneTranslationApiLanguages,
+    );
+
     const initResult = await api.initiateTranslation(file.file, {
-      translateFrom: resolveLanguageForApi(
-        file.selectedSourceLanguage || file.detectedLanguage?.ISO_639_1,
-        standaloneTranslationApiLanguages,
-      ),
+      translateFrom: standaloneSourceLang,
       translateTo: settings.targetLanguage,
       api: settings.translationModel,
       returnContent: true,
@@ -441,6 +473,14 @@ export const useBatchProcessor = ({
       throw initiationError;
     }
 
+    const translationSubmittedAt = Date.now();
+    track('job_submitted', {
+      job_type: 'translate',
+      model: settings.translationModel,
+      source_lang: standaloneSourceLang || '',
+      target_lang: settings.targetLanguage,
+    });
+
     if (initResult.correlation_id) {
       storageService.savePendingJob({
         correlationId: initResult.correlation_id,
@@ -450,7 +490,7 @@ export const useBatchProcessor = ({
         language: settings.targetLanguage,
         model: settings.translationModel,
         format: settings.outputFormat,
-        submittedAt: Date.now(),
+        submittedAt: translationSubmittedAt,
         fileSize: file.file.size,
         subtitleCounts: file.characterCount !== undefined
           ? { characterCount: file.characterCount }
@@ -472,6 +512,12 @@ export const useBatchProcessor = ({
     } else {
       throw new Error('No correlation ID received for translation');
     }
+
+    track('job_completed', {
+      job_type: 'translate',
+      credits_spent: typeof translationResult.data?.total_price === 'number' ? translationResult.data.total_price : 0,
+      duration_s: Math.max(0, Math.round((Date.now() - translationSubmittedAt) / 1000)),
+    });
 
     let outputContent = translationResult.data?.return_content;
     if (!outputContent && translationResult.data?.url) {

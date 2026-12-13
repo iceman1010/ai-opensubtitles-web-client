@@ -33,4 +33,6 @@ interface FileSystemWritableFileStream extends WritableStream {
 
 interface Window {
   showDirectoryPicker?(): Promise<FileSystemDirectoryHandle>;
+  dataLayer?: unknown[];
+  gtag?: (...args: unknown[]) => void;
 }

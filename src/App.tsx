@@ -15,10 +15,12 @@ import Support from './components/Support';
 import SEO from './components/SEO';
 import ProtectedRoute from './components/ProtectedRoute';
 import ChangelogModal from './components/ChangelogModal';
+import CookieBanner from './components/CookieBanner';
 import ErrorBoundary from './components/ErrorBoundary';
 import { APIProvider, useAPI } from './contexts/APIContext';
 import { storageService, AppConfig } from './services/storageService';
 import { activityTracker } from './utils/activityTracker';
+import { trackPageView } from './utils/analytics';
 import { setupNetworkListeners, isOnline } from './utils/networkUtils';
 import { logger } from './utils/errorLogger';
 import appConfig from './config/appConfig.json';
@@ -55,14 +57,21 @@ function getEndpointDisplay(context: string): string {
   return words.length > 0 ? words[words.length - 1] : 'API';
 }
 
-// Scroll to top on route change
+// Scroll to top and track SPA page views on route change
 function ScrollToTop() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const initialMount = useRef(true);
 
   useEffect(() => {
     const el = document.querySelector('.main-content');
     if (el) el.scrollTop = 0;
-  }, [pathname]);
+
+    if (initialMount.current) {
+      initialMount.current = false;
+      return;
+    }
+    trackPageView(`${basePath}${pathname}${search}`);
+  }, [pathname, search]);
 
   return null;
 }
@@ -110,6 +119,7 @@ function App() {
             />
           </ErrorBoundary>
         </APIProvider>
+        <CookieBanner />
       </Router>
     </HelmetProvider>
   );

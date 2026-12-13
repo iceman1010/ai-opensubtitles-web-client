@@ -18,6 +18,7 @@ import { isVideoFile, isAudioFile, isSubtitleFile, isAudioVideoFile } from '../u
 import { consolidateLanguages, getBestVariantForApi } from '../utils/languageMapper';
 import { storageService, PendingJob, SingleFileDraft } from '../services/storageService';
 import { POSSIBLY_SUBMITTED_WARNING } from '../utils/networkUtils';
+import { track, fileExtension } from '../utils/analytics';
 
 interface QualitySummary {
   quality?: QualityReport;
@@ -135,6 +136,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
   // Set once a job's result was delivered for the current file — stops the
   // draft writer from re-creating a "re-pick to continue" draft afterwards
   const jobCompletedRef = useRef(false);
+  const jobStartedAtRef = useRef<number>(0);
   const isPollingRef = useRef(false);
   const pollInFlightRef = useRef(false);
   // Closes the double-click window before isProcessing state re-renders the
@@ -722,6 +724,10 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     }
 
     if (processingType !== 'unknown') {
+      track('file_selected', {
+        file_format: fileExtension(file.name),
+        job_type: processingType === 'transcription' ? 'transcribe' : 'translate',
+      });
       analyzeSelectedFile(file);
     }
   };
@@ -845,6 +851,22 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
         throw new Error(detail);
       }
 
+      jobStartedAtRef.current = Date.now();
+      if (fileType === 'transcription') {
+        track('job_submitted', {
+          job_type: 'transcribe',
+          model: transcriptionOptions.model,
+          language: transcriptionOptions.language,
+        });
+      } else {
+        track('job_submitted', {
+          job_type: 'translate',
+          model: translationOptions.model,
+          source_lang: translationOptions.sourceLanguage,
+          target_lang: translationOptions.destinationLanguage,
+        });
+      }
+
       if (result.status === 'COMPLETED' && result.data) {
         handleCompletedResult(result);
       } else if (result.correlation_id) {
@@ -909,6 +931,13 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     // continue" draft for it afterwards
     jobCompletedRef.current = true;
     storageService.clearSingleFileDraft();
+
+    const startedAt = jobStartedAtRef.current || resumedJob?.submittedAt || Date.now();
+    track('job_completed', {
+      job_type: fileType === 'transcription' ? 'transcribe' : 'translate',
+      credits_spent: typeof result.data.total_price === 'number' ? result.data.total_price : 0,
+      duration_s: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
+    });
 
     let message = `${fileType === 'transcription' ? 'Transcription' : 'Translation'} completed successfully!`;
     if (typeof result.data.total_price === 'number' && result.data.total_price > 0) {
@@ -1317,6 +1346,7 @@ function MainScreen({ config, setAppProcessing, onNavigateToCredits, onCreditsUp
     if (!newFileName) return;
 
     saveTextFile(content, newFileName);
+    track('result_downloaded', { source: 'job_preview' });
     setStatusMessage({ type: 'success', message: `File downloaded: ${newFileName}` });
     setShowPreview(false);
   };

@@ -1,6 +1,7 @@
 import { useState, useCallback, useRef, MutableRefObject } from 'react';
 import { BatchFile, BatchCreditStats, BatchScreenConfig } from '../types';
 import { isSupportedFile, isSubtitleFile } from '../../../utils/fileTypeUtils';
+import { track, fileExtension } from '../../../utils/analytics';
 
 interface UseQueueManagerOptions {
   config: BatchScreenConfig;
@@ -77,6 +78,10 @@ export const useQueueManager = ({
 
       const fileType = isSubtitleFile(file.name) ? 'translation' : 'transcription';
       const fileId = `${Date.now()}-${Math.random()}`;
+      track('file_selected', {
+        file_format: fileExtension(file.name),
+        job_type: fileType === 'transcription' ? 'transcribe' : 'translate',
+      });
 
       // Re-adding a real file replaces its restored reminder row (same name).
       // The new row inherits what the restored row knew (detected language,
